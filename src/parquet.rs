@@ -581,7 +581,7 @@ pub fn xray_parquet_directory(dir: &Path) -> io::Result<DatasetXray> {
         let seed_leaves = acc.base_leaves.clone();
         let seed_ncols = seed_leaves.as_ref().map_or(0, Vec::len);
         let workers_need_samples = acc.sample_rows.is_empty();
-        let n_workers = crate::sys::effective_worker_threads(4, rest.len().div_ceil(4).max(1));
+        let n_workers = crate::sys::effective_worker_threads(8, rest.len().div_ceil(4).max(1));
         let chunk_sz = rest.len().div_ceil(n_workers);
         let mut worker_outs: Vec<io::Result<ShardFold>> = Vec::with_capacity(n_workers);
         std::thread::scope(|scope| {

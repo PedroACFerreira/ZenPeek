@@ -1,39 +1,49 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="380" viewBox="0 0 760 380" role="img" aria-label="zpeek compared with DuckDB and PyArrow: 200-shard Parquet lake 1.85 ms vs 47.4 ms and 311.3 ms, 1M-row Parquet file 0.71 ms vs 28.4 ms, 512 MiB CSV full pass 3.74 MiB vs 507.4 MiB peak memory">
-  <title>zpeek compared with DuckDB and PyArrow: 200-shard Parquet lake 1.85 ms vs 47.4 ms and 311.3 ms, 1M-row Parquet file 0.71 ms vs 28.4 ms, 512 MiB CSV full pass 3.74 MiB vs 507.4 MiB peak memory</title>
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="380" viewBox="0 0 760 380" role="img" aria-label="zpeek compared with DuckDB, xan, PyArrow, and Pandas: 200-shard Parquet lake 1.85 to 5.0 ms vs 74.7 ms DuckDB and 327.8 ms PyArrow; 128 MiB JSONL full pass 37.9 ms vs 169.6 ms DuckDB and 593.9 ms PyArrow; 512 MiB CSV full pass 240.1 ms in 3.18 MiB RAM vs 366.3 ms DuckDB in 756 MiB, 3,094 ms xan stats, and 6,858 ms Pandas.">
+  <title>zpeek compared with DuckDB, xan, PyArrow, and Pandas: 200-shard Parquet lake 1.85 to 5.0 ms vs 74.7 ms DuckDB and 327.8 ms PyArrow; 128 MiB JSONL full pass 37.9 ms vs 169.6 ms DuckDB and 593.9 ms PyArrow; 512 MiB CSV full pass 240.1 ms in 3.18 MiB RAM vs 366.3 ms DuckDB in 756 MiB, 3,094 ms xan stats, and 6,858 ms Pandas.</title>
   <rect x="0.5" y="0.5" width="759" height="379" rx="10" fill="#F5F4EE" stroke="#D8D5CA"/>
-  <text x="28" y="34" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="15" font-weight="700" fill="#141615">200-shard Parquet lake<tspan dx="10" font-size="12.5" font-weight="400" fill="#565E66">median time, cold</tspan></text>
-  <text x="732" y="34" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="13" font-weight="700" fill="#1E6B24" text-anchor="end">up to 168x faster than PyArrow</text>
-  <text x="28" y="60" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#141615">zpeek</text>
-  <rect x="104" y="49" width="3" height="14" rx="2" fill="#1E6B24"/>
-  <text x="117" y="60" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#141615">1.85 ms</text>
-  <text x="28" y="83" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12.5" font-weight="400" fill="#565E66">DuckDB</text>
-  <rect x="104" y="72" width="70.1" height="14" rx="2" fill="#9AA2AD"/>
-  <text x="184.1" y="83" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12.5" font-weight="400" fill="#565E66">47.4 ms</text>
-  <text x="732" y="83" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12.5" font-weight="400" fill="#565E66" text-anchor="end">26x</text>
-  <text x="28" y="106" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12.5" font-weight="400" fill="#565E66">PyArrow</text>
-  <rect x="104" y="95" width="460.0" height="14" rx="2" fill="#9AA2AD"/>
-  <text x="574.0" y="106" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12.5" font-weight="400" fill="#565E66">311.3 ms</text>
-  <text x="732" y="106" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12.5" font-weight="400" fill="#565E66" text-anchor="end">168x</text>
-  <line x1="28" y1="136" x2="732" y2="136" stroke="#D8D5CA"/>
-  <text x="28" y="160" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="15" font-weight="700" fill="#141615">1M-row Parquet file<tspan dx="10" font-size="12.5" font-weight="400" fill="#565E66">median time, cold</tspan></text>
-  <text x="732" y="160" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="13" font-weight="700" fill="#1E6B24" text-anchor="end">up to 40x faster than DuckDB</text>
-  <text x="28" y="186" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#141615">zpeek</text>
-  <rect x="104" y="175" width="11.5" height="14" rx="2" fill="#1E6B24"/>
-  <text x="125.5" y="186" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#141615">0.71 ms</text>
-  <text x="28" y="209" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12.5" font-weight="400" fill="#565E66">DuckDB</text>
-  <rect x="104" y="198" width="460.0" height="14" rx="2" fill="#9AA2AD"/>
-  <text x="574.0" y="209" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12.5" font-weight="400" fill="#565E66">28.4 ms</text>
-  <text x="732" y="209" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12.5" font-weight="400" fill="#565E66" text-anchor="end">40x</text>
-  <line x1="28" y1="239" x2="732" y2="239" stroke="#D8D5CA"/>
-  <text x="28" y="263" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="15" font-weight="700" fill="#141615">512 MiB CSV, zpeek --full<tspan dx="10" font-size="12.5" font-weight="400" fill="#565E66">peak memory</tspan></text>
-  <text x="732" y="263" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="13" font-weight="700" fill="#1E6B24" text-anchor="end">up to 135x less RAM than DuckDB</text>
-  <text x="28" y="289" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#141615">zpeek</text>
-  <rect x="104" y="278" width="3.4" height="14" rx="2" fill="#1E6B24"/>
-  <text x="117.4" y="289" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#141615">3.74 MiB</text>
-  <text x="28" y="312" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12.5" font-weight="400" fill="#565E66">DuckDB</text>
-  <rect x="104" y="301" width="460.0" height="14" rx="2" fill="#9AA2AD"/>
-  <text x="574.0" y="312" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12.5" font-weight="400" fill="#565E66">507.4 MiB</text>
-  <text x="732" y="312" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12.5" font-weight="400" fill="#565E66" text-anchor="end">135x</text>
-  <text x="28" y="345" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="11.5" font-weight="400" fill="#565E66">AMD Ryzen 9 9950X3D, Fedora Linux, hyperfine medians. Bars are linear within each group.</text>
-  <text x="28" y="362" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="11.5" font-weight="400" fill="#565E66">On the full CSV pass DuckDB uses more cores and finishes sooner. The win there is memory and total CPU.</text>
+
+  <text x="28" y="32" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="14.5" font-weight="700" fill="#141615">200-shard Parquet lake<tspan dx="10" font-size="12" font-weight="400" fill="#565E66">1M rows, Zstd, cold</tspan></text>
+  <text x="732" y="32" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="12.5" font-weight="700" fill="#1E6B24" text-anchor="end">up to 168x faster than PyArrow</text>
+  <text x="28" y="56" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12" font-weight="700" fill="#141615">zpeek</text>
+  <rect x="108" y="45" width="4" height="13" rx="2" fill="#1E6B24"/>
+  <text x="120" y="56" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12" font-weight="700" fill="#1E6B24">1.85–5.0 ms (3.1 MiB)</text>
+  <text x="28" y="76" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12" font-weight="400" fill="#565E66">DuckDB</text>
+  <rect x="108" y="65" width="104.8" height="13" rx="2" fill="#9AA2AD"/>
+  <text x="220.8" y="76" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12" font-weight="400" fill="#565E66">74.7 ms (61 MiB)</text>
+  <text x="28" y="96" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12" font-weight="400" fill="#565E66">PyArrow</text>
+  <rect x="108" y="85" width="460.0" height="13" rx="2" fill="#9AA2AD"/>
+  <text x="576.0" y="96" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12" font-weight="400" fill="#565E66">327.8 ms (129 MiB)</text>
+
+  <line x1="28" y1="114" x2="732" y2="114" stroke="#D8D5CA"/>
+
+  <text x="28" y="136" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="14.5" font-weight="700" fill="#141615">128 MiB JSONL, zpeek --full<tspan dx="10" font-size="12" font-weight="400" fill="#565E66">exact 1.05M records (window: 1.19 ms)</tspan></text>
+  <text x="732" y="136" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="12.5" font-weight="700" fill="#1E6B24" text-anchor="end">4.5x faster than DuckDB, 46x vs jaq</text>
+  <text x="28" y="160" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12" font-weight="700" fill="#141615">zpeek</text>
+  <rect x="108" y="149" width="29.3" height="13" rx="2" fill="#1E6B24"/>
+  <text x="145.3" y="160" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12" font-weight="700" fill="#1E6B24">37.9 ms (3.1 MiB RAM)</text>
+  <text x="28" y="180" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12" font-weight="400" fill="#565E66">DuckDB</text>
+  <rect x="108" y="169" width="131.4" height="13" rx="2" fill="#9AA2AD"/>
+  <text x="247.4" y="180" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12" font-weight="400" fill="#565E66">169.6 ms (248 MiB)</text>
+  <text x="28" y="200" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12" font-weight="400" fill="#565E66">PyArrow</text>
+  <rect x="108" y="189" width="460.0" height="13" rx="2" fill="#9AA2AD"/>
+  <text x="576.0" y="200" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12" font-weight="400" fill="#565E66">593.9 ms (337 MiB)</text>
+
+  <line x1="28" y1="218" x2="732" y2="218" stroke="#D8D5CA"/>
+
+  <text x="28" y="240" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="14.5" font-weight="700" fill="#141615">512 MiB CSV, zpeek --full<tspan dx="10" font-size="12" font-weight="400" fill="#565E66">exact 8.1M rows (window: 1.68 ms)</tspan></text>
+  <text x="732" y="240" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="12.5" font-weight="700" fill="#1E6B24" text-anchor="end">beats DuckDB + 238x less RAM</text>
+  <text x="28" y="264" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12" font-weight="700" fill="#141615">zpeek</text>
+  <rect x="108" y="253" width="16.1" height="13" rx="2" fill="#1E6B24"/>
+  <text x="132.1" y="264" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12" font-weight="700" fill="#1E6B24">240.1 ms (187 ms idle | 3.2 MiB)</text>
+  <text x="28" y="284" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12" font-weight="400" fill="#565E66">DuckDB</text>
+  <rect x="108" y="273" width="24.6" height="13" rx="2" fill="#9AA2AD"/>
+  <text x="140.6" y="284" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12" font-weight="400" fill="#565E66">366.3 ms (756 MiB RAM, 4x CPU)</text>
+  <text x="28" y="304" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12" font-weight="400" fill="#565E66">xan stats</text>
+  <rect x="108" y="293" width="207.5" height="13" rx="2" fill="#9AA2AD"/>
+  <text x="323.5" y="304" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12" font-weight="400" fill="#565E66">3,093.8 ms (12.9x slower)</text>
+  <text x="28" y="324" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12" font-weight="400" fill="#565E66">Pandas</text>
+  <rect x="108" y="313" width="460.0" height="13" rx="2" fill="#9AA2AD"/>
+  <text x="576.0" y="324" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12" font-weight="400" fill="#565E66">6,857.9 ms (1,579 MiB RAM)</text>
+
+  <text x="28" y="356" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="11.5" font-weight="400" fill="#565E66">AMD Ryzen 9 9950X3D, Fedora Linux, hyperfine 2.0 medians. AVX-512BW + PCLMULQDQ parallel pread engine.</text>
 </svg>

@@ -1,29 +1,52 @@
-//! Zero-DOM JSONL / NDJSON X-ray (`head`/`mid`/`tail` `256 KiB` windows + `--full` stream).
+//! Zero-DOM JSONL / NDJSON X-ray (`head`/`mid`/`tail` `256 KiB` windows + parallel `--full` engine).
 //! Discovers top-level union schema, presence %, inferred types, unpaired `\uD800`..`\uDFFF`
 //! lone surrogates, `WIDE_CELL_TRAP`, `EMBEDDED_NUL`, and width-clamped sample records.
 
 use std::{
     collections::HashMap,
+    hash::{BuildHasherDefault, Hasher},
     io::{self, Read},
     path::Path,
 };
 
 use crate::{
-    auth::fast_hash64,
+    auth::rapid_hash64,
     hazards::{DataHazard, find_lone_json_surrogate},
     simd::{ByteHazards, scan_byte_hazards, scan_byte_hazards_with_seam},
     sketch::{ColumnXray, DatasetXray, Hll10, TableXray},
     sys::{clamp_cell_str, open_regular_ro, pread_full},
-    tabular::record_byte_hazards,
+    tabular::{fast_parse_f64_bytes, fast_parse_i64, record_byte_hazards},
 };
 
 const WINDOW_BYTES: usize = 256 * 1024;
+const PARALLEL_JSONL_MIN_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SCHEMA_KEYS: usize = 256;
 const MAX_JSON_KEY_BYTES: usize = 256;
 const MAX_JSONL_LINE_BYTES: usize = 512 * 1024;
 
+#[derive(Default)]
+struct IdentityU64Hasher(u64);
+
+impl Hasher for IdentityU64Hasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        self.0 = rapid_hash64(bytes);
+    }
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+}
+
+type FastKeyBuckets = HashMap<u64, Vec<usize>, BuildHasherDefault<IdentityU64Hasher>>;
+
 #[derive(Clone, Default)]
 struct JsonFieldStats {
+    raw_key: Box<[u8]>,
     name: String,
     present_rows: u64,
     null_rows: u64,
@@ -63,29 +86,123 @@ impl JsonFieldStats {
         }
         if kinds.is_empty() { "null".to_string() } else { kinds.join("|") }
     }
+
+    fn merge_from(&mut self, other: Self) {
+        self.present_rows += other.present_rows;
+        self.null_rows += other.null_rows;
+        self.t_int += other.t_int;
+        self.t_float += other.t_float;
+        self.t_bool += other.t_bool;
+        self.t_str += other.t_str;
+        self.t_arr += other.t_arr;
+        self.t_obj += other.t_obj;
+        if let Some(v) = other.min_int {
+            self.min_int = Some(self.min_int.map_or(v, |c| c.min(v)));
+        }
+        if let Some(v) = other.max_int {
+            self.max_int = Some(self.max_int.map_or(v, |c| c.max(v)));
+        }
+        if let Some(v) = other.min_num {
+            self.min_num = Some(self.min_num.map_or(v, |c| c.min(v)));
+        }
+        if let Some(v) = other.max_num {
+            self.max_num = Some(self.max_num.map_or(v, |c| c.max(v)));
+        }
+        if other.max_val_bytes > self.max_val_bytes {
+            self.max_val_bytes = other.max_val_bytes;
+        }
+        if let (Some(dh), Some(sh)) = (&mut self.hll, &other.hll) {
+            dh.merge(sh);
+        }
+    }
 }
 
 struct JsonlAccumulator {
     fields: Vec<JsonFieldStats>,
-    field_idx: HashMap<String, usize>,
+    key_buckets: FastKeyBuckets,
     sampled_rows: u64,
     sampled_bytes: u64,
     malformed_lines: u64,
     sample_records: Vec<HashMap<String, String>>,
     track_hll: bool,
+    saw_lone_surrogate: bool,
 }
 
 impl JsonlAccumulator {
     fn new(track_hll: bool) -> Self {
         Self {
             fields: Vec::new(),
-            field_idx: HashMap::new(),
+            key_buckets: FastKeyBuckets::default(),
             sampled_rows: 0,
             sampled_bytes: 0,
             malformed_lines: 0,
             sample_records: Vec::with_capacity(3),
             track_hll,
+            saw_lone_surrogate: false,
         }
+    }
+
+    #[inline(always)]
+    fn lookup_or_insert_field(&mut self, key_raw: &[u8], expected_col: usize) -> Option<usize> {
+        if let Some(f) = self.fields.get(expected_col)
+            && f.raw_key.as_ref() == key_raw
+        {
+            return Some(expected_col);
+        }
+        let kh = rapid_hash64(key_raw);
+        if let Some(bucket) = self.key_buckets.get(&kh) {
+            for &idx in bucket {
+                if self.fields[idx].raw_key.as_ref() == key_raw {
+                    return Some(idx);
+                }
+            }
+        }
+        if self.fields.len() >= MAX_SCHEMA_KEYS || key_raw.len() > MAX_JSON_KEY_BYTES {
+            return None;
+        }
+        let idx = self.fields.len();
+        let name = String::from_utf8_lossy(key_raw).into_owned();
+        self.fields.push(JsonFieldStats {
+            raw_key: key_raw.into(),
+            name,
+            hll: self.track_hll.then(|| Box::new(Hll10::default())),
+            ..Default::default()
+        });
+        self.key_buckets.entry(kh).or_default().push(idx);
+        Some(idx)
+    }
+
+    fn merge_stripe(&mut self, other: Self) -> bool {
+        self.sampled_rows += other.sampled_rows;
+        self.sampled_bytes += other.sampled_bytes;
+        self.malformed_lines += other.malformed_lines;
+        for rec in other.sample_records {
+            if self.sample_records.len() < 3 {
+                self.sample_records.push(rec);
+            }
+        }
+        for of in other.fields {
+            let kh = rapid_hash64(&of.raw_key);
+            let mut existing = None;
+            if let Some(bucket) = self.key_buckets.get(&kh) {
+                for &idx in bucket {
+                    if self.fields[idx].raw_key == of.raw_key {
+                        existing = Some(idx);
+                        break;
+                    }
+                }
+            }
+            if let Some(idx) = existing {
+                self.fields[idx].merge_from(of);
+            } else if self.fields.len() < MAX_SCHEMA_KEYS {
+                let idx = self.fields.len();
+                self.key_buckets.entry(kh).or_default().push(idx);
+                self.fields.push(of);
+            } else {
+                return false;
+            }
+        }
+        true
     }
 
     fn ingest_line(&mut self, mut raw_line: &[u8], line_no: u64, hazards: &mut Vec<DataHazard>) {
@@ -106,14 +223,22 @@ impl JsonlAccumulator {
         self.sampled_rows += 1;
         self.sampled_bytes += (raw_line.len() + 1) as u64;
 
-        if let Some(sur_off) = find_lone_json_surrogate(trimmed)
-            && !hazards.iter().any(|h| h.code == "LONE_SURROGATE")
+        if !self.saw_lone_surrogate
+            && memchr::memchr(b'\\', trimmed).is_some()
+            && let Some(sur_off) = find_lone_json_surrogate(trimmed)
         {
-            hazards.push(DataHazard::err(
-                "LONE_SURROGATE",
-                if line_no > 0 { format!("line:{line_no}:col:{sur_off}") } else { format!("col:{sur_off}") },
-                "unpaired UTF-16 JSON surrogate escape (`\\uD800`..`\\uDFFF`) — crashes strict JSONB/Rust decoders",
-            ));
+            self.saw_lone_surrogate = true;
+            if !hazards.iter().any(|h| h.code == "LONE_SURROGATE") {
+                hazards.push(DataHazard::err(
+                    "LONE_SURROGATE",
+                    if line_no > 0 {
+                        format!("line:{line_no}:col:{sur_off}")
+                    } else {
+                        format!("col:{sur_off}")
+                    },
+                    "unpaired UTF-16 JSON surrogate escape (`\\uD800`..`\\uDFFF`) — crashes strict JSONB/Rust decoders",
+                ));
+            }
         }
 
         if trimmed.len() < 2 || trimmed[0] != b'{' || trimmed[trimmed.len() - 1] != b'}' {
@@ -126,6 +251,7 @@ impl JsonlAccumulator {
 
         let mut i = 1usize;
         let end = trimmed.len() - 1;
+        let mut expected_col = 0usize;
         while i < end {
             while i < end && (trimmed[i].is_ascii_whitespace() || trimmed[i] == b',') {
                 i += 1;
@@ -137,7 +263,7 @@ impl JsonlAccumulator {
                 self.malformed_lines += 1;
                 return;
             }
-            let Some((key, after_k)) = scan_json_str(trimmed, i) else {
+            let Some((key_raw, after_k)) = scan_json_key_raw(trimmed, i) else {
                 self.malformed_lines += 1;
                 return;
             };
@@ -163,21 +289,10 @@ impl JsonlAccumulator {
             };
             i = after_v;
 
-            let fidx = match self.field_idx.get(key.as_ref()) {
-                Some(&idx) => idx,
-                None if self.fields.len() < MAX_SCHEMA_KEYS && key.len() <= MAX_JSON_KEY_BYTES => {
-                    let idx = self.fields.len();
-                    let owned_k = key.clone().into_owned();
-                    self.field_idx.insert(owned_k.clone(), idx);
-                    self.fields.push(JsonFieldStats {
-                        name: owned_k,
-                        hll: self.track_hll.then(|| Box::new(Hll10::default())),
-                        ..Default::default()
-                    });
-                    idx
-                }
-                None => continue,
+            let Some(fidx) = self.lookup_or_insert_field(key_raw, expected_col) else {
+                continue;
             };
+            expected_col = fidx + 1;
 
             let st = &mut self.fields[fidx];
             if val_slice.len() > st.max_val_bytes {
@@ -220,7 +335,7 @@ impl JsonlAccumulator {
             if !matches!(kind, JsonValKind::Null)
                 && let Some(ref mut hll) = st.hll
             {
-                hll.insert_hash(fast_hash64(val_slice));
+                hll.insert_hash(rapid_hash64(val_slice));
             }
             if want_sample {
                 let disp = if kind == JsonValKind::Str && val_slice.len() >= 2 {
@@ -228,7 +343,7 @@ impl JsonlAccumulator {
                 } else {
                     clamp_cell_str(&String::from_utf8_lossy(val_slice), 40)
                 };
-                srec.insert(key.into_owned(), disp);
+                srec.insert(st.name.clone(), disp);
             }
         }
 
@@ -251,6 +366,12 @@ enum JsonValKind {
 
 pub fn xray_jsonl_file(path: &Path, full_scan: bool) -> io::Result<DatasetXray> {
     let (file, stamp) = open_regular_ro(path)?;
+    if full_scan
+        && stamp.size >= PARALLEL_JSONL_MIN_BYTES
+        && let Some(xr) = xray_jsonl_parallel_full(path, &file, stamp.size)?
+    {
+        return Ok(xr);
+    }
     if full_scan || stamp.size <= (WINDOW_BYTES * 3) as u64 {
         let mut rdr = file;
         return xray_jsonl_reader(path.display().to_string(), stamp.size, &mut rdr, true);
@@ -304,8 +425,6 @@ pub fn xray_jsonl_file(path: &Path, full_scan: bool) -> io::Result<DatasetXray> 
         }
     }
 
-    // Fallback when individual JSONL records are wider than a `256 KiB` window (`acc.sampled_rows == 0`):
-    // stream up to `2 MiB` so `256..512 KiB` wide JSONL records get real schema + row estimates instead of `0`!
     if acc.sampled_rows == 0 && stamp.size > WINDOW_BYTES as u64 {
         const WIDE_FALLBACK_CAP: u64 = 2 * 1024 * 1024;
         struct PreadCapReader<'a> {
@@ -373,6 +492,289 @@ pub fn xray_jsonl_file(path: &Path, full_scan: bool) -> io::Result<DatasetXray> 
         acc,
         hazards,
     )
+}
+
+struct JsonlWorkerOut {
+    acc: JsonlAccumulator,
+    hz: ByteHazards,
+    raw_lines: u64,
+    bom_hazard: bool,
+    surrogate_loc: Option<(u64, usize)>,
+    wide_line: Option<(u64, &'static str)>,
+    fallback_seq: bool,
+}
+
+fn find_first_lf_after(file: &std::fs::File, start_off: u64, file_size: u64) -> io::Result<u64> {
+    let mut pos = start_off;
+    let mut buf = vec![0u8; 64 * 1024];
+    while pos < file_size {
+        let want = ((file_size - pos).min(buf.len() as u64)) as usize;
+        let got = pread_full(file, &mut buf[..want], pos)?;
+        if got == 0 {
+            return Ok(pos);
+        }
+        if let Some(rel) = memchr::memchr(b'\n', &buf[..got]) {
+            return Ok(pos + rel as u64 + 1);
+        }
+        pos += got as u64;
+    }
+    Ok(file_size)
+}
+
+fn xray_jsonl_parallel_full(
+    path: &Path,
+    file: &std::fs::File,
+    file_size: u64,
+) -> io::Result<Option<DatasetXray>> {
+    let max_stripes = (file_size / (WINDOW_BYTES as u64)).max(1) as usize;
+    let n_workers = crate::sys::effective_worker_threads(6, max_stripes.min(6));
+    if n_workers <= 1 {
+        return Ok(None);
+    }
+
+    let mut bounds = vec![0u64; n_workers + 1];
+    bounds[0] = 0;
+    bounds[n_workers] = file_size;
+    for w in 1..n_workers {
+        let raw_off = ((file_size as u128 * w as u128) / (n_workers as u128)) as u64;
+        let aligned = find_first_lf_after(file, raw_off, file_size)?;
+        bounds[w] = aligned.max(bounds[w - 1]);
+    }
+
+    let mut worker_outs: Vec<JsonlWorkerOut> = Vec::with_capacity(n_workers);
+    let mut scan_err: Option<io::Error> = None;
+    let mut spawn_failed = false;
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(n_workers);
+        for w in 0..n_workers {
+            let b0 = bounds[w];
+            let b1 = bounds[w + 1];
+            let is_first = w == 0;
+            let is_last = b1 == file_size;
+            handles.push(
+                std::thread::Builder::new().stack_size(512 * 1024).spawn_scoped(
+                    scope,
+                    move || -> io::Result<JsonlWorkerOut> {
+                        let mut out = JsonlWorkerOut {
+                            acc: JsonlAccumulator::new(true),
+                            hz: ByteHazards::default(),
+                            raw_lines: 0,
+                            bom_hazard: false,
+                            surrogate_loc: None,
+                            wide_line: None,
+                            fallback_seq: false,
+                        };
+                        if b0 >= b1 {
+                            return Ok(out);
+                        }
+                        let mut buf = vec![0u8; WINDOW_BYTES];
+                        let mut carry: Vec<u8> = Vec::new();
+                        let mut local_hazards: Vec<DataHazard> = Vec::new();
+                        let mut pos = b0;
+                        let mut dropping_monster = false;
+                        let mut utf8_rem = [0u8; 3];
+                        let mut utf8_rem_len = 0usize;
+                        let mut prev_cr = false;
+                        let mut reached_eof_early = false;
+
+                        while pos < b1 {
+                            let want = ((b1 - pos).min(buf.len() as u64)) as usize;
+                            let got = pread_full(file, &mut buf[..want], pos)?;
+                            if got == 0 {
+                                reached_eof_early = true;
+                                break;
+                            }
+                            let chunk = &buf[..got];
+                            let (hz_chunk, (next_rem, next_rem_len)) = scan_byte_hazards_with_seam(
+                                chunk,
+                                pos,
+                                &utf8_rem[..utf8_rem_len],
+                                true,
+                                prev_cr,
+                            );
+                            utf8_rem = next_rem;
+                            utf8_rem_len = next_rem_len;
+                            prev_cr = chunk.last() == Some(&b'\r');
+                            out.hz.merge(&hz_chunk);
+                            pos += got as u64;
+
+                            let mut cpos = 0usize;
+                            while cpos < got {
+                                if let Some(rel) = memchr::memchr(b'\n', &chunk[cpos..got]) {
+                                    let seg = &chunk[cpos..cpos + rel];
+                                    out.raw_lines += 1;
+                                    let eff_line = if is_first {
+                                        out.raw_lines
+                                    } else {
+                                        out.raw_lines.saturating_add(1)
+                                    };
+                                    if !dropping_monster {
+                                        if seg.len() > 128 * 1024
+                                            || carry.len() + seg.len() > 128 * 1024
+                                        {
+                                            out.fallback_seq = true;
+                                            break;
+                                        }
+                                        if carry.is_empty() {
+                                            out.acc.ingest_line(seg, eff_line, &mut local_hazards);
+                                        } else {
+                                            carry.extend_from_slice(seg);
+                                            out.acc.ingest_line(
+                                                &carry,
+                                                eff_line,
+                                                &mut local_hazards,
+                                            );
+                                            carry.clear();
+                                        }
+                                    } else {
+                                        carry.clear();
+                                        dropping_monster = false;
+                                    }
+                                    if out.surrogate_loc.is_none()
+                                        && let Some(sh) = local_hazards
+                                            .iter()
+                                            .find(|h| h.code == "LONE_SURROGATE")
+                                        && let Some(col_s) = sh.location.rsplit(":col:").next()
+                                        && let Ok(col_n) = col_s.parse::<usize>()
+                                    {
+                                        out.surrogate_loc = Some((out.raw_lines, col_n));
+                                    }
+                                    if out.acc.fields.len() >= MAX_SCHEMA_KEYS {
+                                        out.fallback_seq = true;
+                                        break;
+                                    }
+                                    cpos += rel + 1;
+                                } else {
+                                    let seg = &chunk[cpos..got];
+                                    if !dropping_monster {
+                                        if carry.len() + seg.len() > 128 * 1024 {
+                                            out.fallback_seq = true;
+                                            break;
+                                        }
+                                        let rem = MAX_JSONL_LINE_BYTES.saturating_sub(carry.len());
+                                        carry.extend_from_slice(&seg[..seg.len().min(rem)]);
+                                        if carry.len() >= MAX_JSONL_LINE_BYTES {
+                                            if out.wide_line.is_none() {
+                                                out.wide_line = Some((
+                                                    out.raw_lines + 1,
+                                                    "JSONL record exceeds 512 KiB on a single line — streaming prefix only to preserve < 12 MiB RSS",
+                                                ));
+                                            }
+                                            out.acc.sampled_rows += 1;
+                                            carry.clear();
+                                            dropping_monster = true;
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                            if out.fallback_seq {
+                                break;
+                            }
+                        }
+
+                        if is_last || reached_eof_early {
+                            if utf8_rem_len > 0 {
+                                if out.hz.first_invalid_utf8_off.is_none() {
+                                    out.hz.first_invalid_utf8_off =
+                                        Some(pos.saturating_sub(utf8_rem_len as u64));
+                                }
+                                out.hz.invalid_utf8_count += 1;
+                            }
+                            if !dropping_monster && !carry.is_empty() {
+                                out.raw_lines += 1;
+                                let eff_line =
+                                    if is_first { out.raw_lines } else { out.raw_lines + 1 };
+                                out.acc.ingest_line(&carry, eff_line, &mut local_hazards);
+                                if out.surrogate_loc.is_none()
+                                    && let Some(sh) =
+                                        local_hazards.iter().find(|h| h.code == "LONE_SURROGATE")
+                                    && let Some(col_s) = sh.location.rsplit(":col:").next()
+                                    && let Ok(col_n) = col_s.parse::<usize>()
+                                {
+                                    out.surrogate_loc = Some((out.raw_lines, col_n));
+                                }
+                            }
+                        }
+
+                        out.bom_hazard = local_hazards.iter().any(|h| h.code == "BOM_PREFIX");
+                        Ok(out)
+                    },
+                ),
+            );
+        }
+
+        for h_res in handles {
+            match h_res {
+                Ok(h) => match h.join().unwrap_or_else(|_| Err(io::Error::other("worker panic"))) {
+                    Ok(wo) => worker_outs.push(wo),
+                    Err(e) if scan_err.is_none() => scan_err = Some(e),
+                    Err(_) => {}
+                },
+                Err(_) => spawn_failed = true,
+            }
+        }
+    });
+    if spawn_failed {
+        return Ok(None);
+    }
+    if let Some(e) = scan_err {
+        return Err(e);
+    }
+    if worker_outs.iter().any(|wo| wo.fallback_seq) {
+        return Ok(None);
+    }
+
+    let mut merged_acc = JsonlAccumulator::new(true);
+    let mut hz_bytes = ByteHazards::default();
+    let mut hazards: Vec<DataHazard> = Vec::new();
+    let mut cum_lines = 0u64;
+    let mut emitted_surrogate = false;
+    let mut emitted_wide_line = false;
+
+    for wo in worker_outs {
+        if wo.bom_hazard && !hazards.iter().any(|h| h.code == "BOM_PREFIX") {
+            hazards.push(DataHazard::warn(
+                "BOM_PREFIX",
+                "offset:0",
+                "UTF-8 BOM (`EF BB BF`) prefix on first JSONL line",
+            ));
+        }
+        if !emitted_surrogate && let Some((rel_l, col_n)) = wo.surrogate_loc {
+            emitted_surrogate = true;
+            hazards.push(DataHazard::err(
+                "LONE_SURROGATE",
+                format!("line:{}:col:{col_n}", cum_lines + rel_l),
+                "unpaired UTF-16 JSON surrogate escape (`\\uD800`..`\\uDFFF`) — crashes strict JSONB/Rust decoders",
+            ));
+        }
+        if !emitted_wide_line && let Some((rel_l, msg)) = wo.wide_line {
+            emitted_wide_line = true;
+            hazards.push(DataHazard::warn(
+                "WIDE_CELL_TRAP",
+                format!("line:{}", cum_lines + rel_l),
+                msg,
+            ));
+        }
+        hz_bytes.merge(&wo.hz);
+        cum_lines += wo.raw_lines;
+        if !merged_acc.merge_stripe(wo.acc) {
+            return Ok(None);
+        }
+    }
+
+    record_byte_hazards(&hz_bytes, &mut hazards);
+    finalize_jsonl_xray(
+        path.display().to_string(),
+        file_size,
+        Some(merged_acc.sampled_rows),
+        true,
+        "full_scan",
+        merged_acc,
+        hazards,
+    )
+    .map(Some)
 }
 
 pub fn xray_jsonl_reader<R: Read>(
@@ -466,7 +868,6 @@ pub fn xray_jsonl_reader_with_cap<R: Read>(
                     let rem = MAX_JSONL_LINE_BYTES.saturating_sub(carry.len());
                     carry.extend_from_slice(&seg[..seg.len().min(rem)]);
                     if carry.len() >= MAX_JSONL_LINE_BYTES {
-                        // Bounded RAM even on a 50 MB single-line JSONL monster!
                         if !hazards.iter().any(|h| h.code == "WIDE_CELL_TRAP") {
                             hazards.push(DataHazard::warn(
                                 "WIDE_CELL_TRAP",
@@ -612,32 +1013,70 @@ fn finalize_jsonl_xray(
     })
 }
 
+#[inline]
 fn trim_ascii(b: &[u8]) -> &[u8] {
-    let s = b.iter().position(|x| !x.is_ascii_whitespace()).unwrap_or(b.len());
-    let e = b.iter().rposition(|x| !x.is_ascii_whitespace()).map_or(s, |p| p + 1);
+    let mut s = 0usize;
+    let mut e = b.len();
+    while s < e && b[s].is_ascii_whitespace() {
+        s += 1;
+    }
+    while e > s && b[e - 1].is_ascii_whitespace() {
+        e -= 1;
+    }
     &b[s..e]
 }
 
-#[inline]
-fn scan_json_str(b: &[u8], start_q: usize) -> Option<(std::borrow::Cow<'_, str>, usize)> {
+#[inline(always)]
+fn find_quote_or_esc(s: &[u8]) -> Option<usize> {
+    let mut off = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use core::arch::x86_64::*;
+        let v_q = _mm_set1_epi8(b'"' as i8);
+        let v_e = _mm_set1_epi8(b'\\' as i8);
+        while off + 16 <= s.len() {
+            let chunk = _mm_loadu_si128(s.as_ptr().add(off) as *const __m128i);
+            let m = _mm_movemask_epi8(_mm_or_si128(
+                _mm_cmpeq_epi8(chunk, v_q),
+                _mm_cmpeq_epi8(chunk, v_e),
+            ));
+            if m != 0 {
+                return Some(off + (m as u32).trailing_zeros() as usize);
+            }
+            off += 16;
+        }
+    }
+    while off < s.len() {
+        let b = s[off];
+        if b == b'"' || b == b'\\' {
+            return Some(off);
+        }
+        off += 1;
+    }
+    None
+}
+
+#[inline(always)]
+fn scan_json_key_raw(b: &[u8], start_q: usize) -> Option<(&[u8], usize)> {
     let mut i = start_q + 1;
     while i < b.len() {
-        let rel = memchr::memchr2(b'"', b'\\', &b[i..])?;
+        let rel = find_quote_or_esc(&b[i..])?;
         let pos = i + rel;
         if b[pos] == b'"' {
-            return Some((String::from_utf8_lossy(&b[start_q + 1..pos]), pos + 1));
+            return Some((&b[start_q + 1..pos], pos + 1));
         }
         i = pos + 2;
     }
     None
 }
 
+#[inline]
 fn scan_json_val(b: &[u8], start: usize) -> Option<(&[u8], JsonValKind, usize)> {
     match b[start] {
         b'"' => {
             let mut i = start + 1;
             while i < b.len() {
-                let rel = memchr::memchr2(b'"', b'\\', &b[i..])?;
+                let rel = find_quote_or_esc(&b[i..])?;
                 let pos = i + rel;
                 if b[pos] == b'"' {
                     return Some((&b[start..pos + 1], JsonValKind::Str, pos + 1));
@@ -656,14 +1095,13 @@ fn scan_json_val(b: &[u8], start: usize) -> Option<(&[u8], JsonValKind, usize)> 
                     b'"' => {
                         i += 1;
                         while i < b.len() {
-                            if b[i] == b'\\' {
-                                i += 2;
-                            } else if b[i] == b'"' {
-                                i += 1;
+                            let rel = find_quote_or_esc(&b[i..])?;
+                            let pos = i + rel;
+                            if b[pos] == b'"' {
+                                i = pos + 1;
                                 break;
-                            } else {
-                                i += 1;
                             }
+                            i = pos + 2;
                         }
                     }
                     c if c == open => {
@@ -687,19 +1125,19 @@ fn scan_json_val(b: &[u8], start: usize) -> Option<(&[u8], JsonValKind, usize)> 
                 i += 1;
             }
             let raw = &b[start..i];
-            let s = core::str::from_utf8(raw).ok()?;
-            let kind = match s {
-                "null" => JsonValKind::Null,
-                "true" | "false" => JsonValKind::Bool,
-                _ if let Ok(iv) = s.parse::<i64>() => JsonValKind::Int(iv),
-                _ if let Ok(fv) = s.parse::<f64>()
-                    && fv.is_finite() =>
-                {
-                    JsonValKind::Float(fv)
-                }
-                _ => return None,
-            };
-            Some((raw, kind, i))
+            if raw == b"null" {
+                return Some((raw, JsonValKind::Null, i));
+            }
+            if raw == b"true" || raw == b"false" {
+                return Some((raw, JsonValKind::Bool, i));
+            }
+            if let Some(iv) = fast_parse_i64(raw) {
+                return Some((raw, JsonValKind::Int(iv), i));
+            }
+            if let Some(fv) = fast_parse_f64_bytes(raw) {
+                return Some((raw, JsonValKind::Float(fv), i));
+            }
+            None
         }
     }
 }

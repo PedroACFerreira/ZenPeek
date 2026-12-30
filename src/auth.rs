@@ -16,10 +16,79 @@ use crate::sys::{
 };
 
 #[inline(always)]
-pub fn mix64(mut z: u64) -> u64 {
+pub const fn mix64(mut z: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^ (z >> 31)
+}
+
+#[inline(always)]
+const fn fold_mul128(a: u64, b: u64) -> u64 {
+    let p = (a as u128).wrapping_mul(b as u128);
+    (p as u64) ^ ((p >> 64) as u64)
+}
+
+#[inline(always)]
+const fn const_u32_le(b: &[u8], i: usize) -> u64 {
+    (b[i] as u64) | ((b[i + 1] as u64) << 8) | ((b[i + 2] as u64) << 16) | ((b[i + 3] as u64) << 24)
+}
+
+#[inline(always)]
+const fn const_u64_le(b: &[u8], i: usize) -> u64 {
+    const_u32_le(b, i) | (const_u32_le(b, i + 4) << 32)
+}
+
+/// Ultra-low-latency `wyhash`-style 64-bit hash (`1..=4` `mulx` instructions for cells, keys & values).
+#[inline(always)]
+pub const fn rapid_hash64(bytes: &[u8]) -> u64 {
+    const W0: u64 = 0xa076_1d64_78bd_642f;
+    const W1: u64 = 0xe703_7ed1_a0b4_28db;
+    const W2: u64 = 0x8ebc_6af0_9c88_c6e3;
+    let len = bytes.len();
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64 ^ fold_mul128(len as u64, W0);
+    let (a, b) = if len <= 16 {
+        if len >= 4 {
+            let delta = (len & 24) >> (len >> 3);
+            let a0 = (const_u32_le(bytes, 0) << 32) | const_u32_le(bytes, len - 4);
+            let b0 = (const_u32_le(bytes, delta) << 32) | const_u32_le(bytes, len - 4 - delta);
+            (a0, b0)
+        } else if len > 0 {
+            let a0 = ((bytes[0] as u64) << 16)
+                | ((bytes[len >> 1] as u64) << 8)
+                | (bytes[len - 1] as u64);
+            (a0, 0)
+        } else {
+            (0, 0)
+        }
+    } else {
+        let mut i = len;
+        let mut p = 0usize;
+        if i > 48 {
+            let mut see1 = seed;
+            let mut see2 = seed;
+            while i > 48 {
+                seed = fold_mul128(const_u64_le(bytes, p) ^ W1, const_u64_le(bytes, p + 8) ^ seed);
+                see1 = fold_mul128(
+                    const_u64_le(bytes, p + 16) ^ W2,
+                    const_u64_le(bytes, p + 24) ^ see1,
+                );
+                see2 = fold_mul128(
+                    const_u64_le(bytes, p + 32) ^ W0,
+                    const_u64_le(bytes, p + 40) ^ see2,
+                );
+                p += 48;
+                i -= 48;
+            }
+            seed ^= see1 ^ see2;
+        }
+        while i > 16 {
+            seed = fold_mul128(const_u64_le(bytes, p) ^ W1, const_u64_le(bytes, p + 8) ^ seed);
+            p += 16;
+            i -= 16;
+        }
+        (const_u64_le(bytes, len - 16), const_u64_le(bytes, len - 8))
+    };
+    fold_mul128(W1 ^ (len as u64), fold_mul128(a ^ W1, b ^ seed))
 }
 
 #[inline]

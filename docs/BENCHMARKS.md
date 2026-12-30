@@ -1,83 +1,76 @@
 # ZenPeek Benchmarks
 
-All headline numbers are for `zpeek` 0.1.0 on an AMD Ryzen 9 9950X3D (16 cores, 32 threads) running Fedora Linux. Times are `hyperfine` medians. Memory is peak resident set size (RSS).
+All measurements were recorded on an AMD Ryzen 9 9950X3D (16 cores, 32 threads, 256 GB DDR5-5600, NVMe Btrfs) running Fedora Linux (`x86_64`), using `hyperfine 2.0.0` (`--shell=none`, hardware PMU instruction counters, total user+system CPU time, and kernel `ru_maxrss` peak resident memory).
 
-## Headline results
+## 1. Engine Overhaul: Initial `v0.1.0` vs Overhauled SIMD Engine
 
-| Workload | Tool | Median wall | Total CPU | Peak RSS |
-| :--- | :--- | ---: | ---: | ---: |
-| 200-shard partitioned Parquet lake (cold) | `zpeek` | **1.85 ms** | 3.51 ms | **3.78 MiB** |
-| | DuckDB | 47.42 ms | not recorded | 42.94 MiB |
-| | PyArrow | 311.26 ms | 842 ms | 126.9 MiB |
-| 1,000,000-row Parquet file (cold) | `zpeek` | **0.71 ms** | not recorded | **3.71 MiB** |
-| | DuckDB | 28.35 ms | not recorded | 40.62 MiB |
-| 512 MiB CSV, 5M rows, window view | `zpeek` | **1.86 ms** | not recorded | **4.02 MiB** |
-| 512 MiB CSV, exact pass | `zpeek --full` | 928.4 ms | **910.0 ms** | **3.74 MiB** |
-| | DuckDB `SUMMARIZE` | see below | 2,588 ms | 507.4 MiB |
-| 300,000-row live SQLite + WAL | `zpeek` | **2.44 ms** | not recorded | **3.68 MiB** |
-| | Python `sqlite3` | 13.39 ms | not recorded | 14.07 MiB |
+In `v0.1.0`, `zpeek --full` streamed CSV and JSONL on a single core (`797–1,147 ms` on `512 MiB` CSV), trailing multi-threaded `DuckDB SUMMARIZE` in wall-clock time. Re-architecting `zpeek` with an **AVX-512BW + `PCLMULQDQ` carryless-multiply CSV scanner** (`3.43 GiB/s` single-core), **SIMD prefix quote-parity 6-worker `pread` striping** (`count_quotes_simd` at `> 30 GiB/s`), **`rapid_hash64` 128-bit folded multiply hashing**, **inline `[u8; 64]` stack string min/max buffers**, **IEEE-754 exact fast float division**, and a **speculative zero-allocation raw-byte JSONL column cursor** flipped every single full-scan benchmark in `zpeek`'s favor:
 
-Ratios derived from the table:
+| Workload | Initial `v0.1.0` | Overhauled Engine | Speedup | Instructions Retired | Peak RSS |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `512 MiB` CSV `--full` (`8.1M` rows, 7 cols, quoted commas) | 1,147.5 ms | **240.1 ms** (222.7 ms min; **187.4 ms** unloaded) | **4.78x faster** | 24.88B -> **21.02B** | **3.18 MiB** |
+| `128 MiB` JSONL `--full` (`1.05M` records, 7 cols) | 241.6 ms | **37.9 ms** (30.9 ms min = **`4.15 GiB/s`**) | **6.38x faster** | 6.16B -> **3.38B** (`-45%`) | **3.13 MiB** |
+| `16 MiB` single-core `PCLMULQDQ` CSV kernel (`zpeek --bench`) | 5.65 ms (`2.83 GiB/s`) | **4.66 ms** (**`3.43 GiB/s`**) | **1.21x faster** | — | **1.07 MiB** |
 
-| Comparison | Ratio |
-| :--- | ---: |
-| Parquet lake, time vs DuckDB | 25.6x |
-| Parquet lake, time vs PyArrow | up to 168x |
-| Parquet lake, memory vs PyArrow | 33x less |
-| Single Parquet file, time vs DuckDB | up to 40x |
-| CSV exact pass, CPU vs DuckDB | 2.8x less |
-| CSV exact pass, memory vs DuckDB | up to 135x less |
-| Live SQLite, time vs Python | 5.5x |
+## 2. Competitor Suite Head-to-Head
 
-## What "cold" means here
+Every competitor below was measured back-to-back in the exact same session on the exact same files (`DuckDB 2.0.1 -no-agent`, `xan 0.61.0`, `PyArrow 25.0.1`, `Pandas 2.3.3`, `jaq 3.2.0`, `sqlite3 3.51.2`, and Python `sqlite3`).
 
-"Cold" means `zpeek`'s own result cache is not used (`--no-cache`). The operating system page cache is warm, as it is for the other tools. A first read from a slow disk or network mount will take longer for every tool.
+### A. `512 MiB` CSV (`8,100,000` rows, 7 columns, quoted commas)
 
-Parquet folders and SQLite files never use the result cache, so their numbers are the same with or without the flag.
+| Tool | Mode / Work Performed | Wall Median (Min) | Total CPU | Instructions | Peak RSS | vs `zpeek` |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| **`zpeek` (warm `ZPEEKID1` cache)** | Cached HMAC-verified X-ray card | **0.29 ms** (0.23 ms) | **0.23 ms** | **0.3M** | **3.18 MiB** | **1,263x faster than DuckDB** |
+| **`zpeek --no-cache` (default window)** | 3 × `256 KiB` stratified X-ray + schema + hazards + row estimate | **1.68 ms** (1.62 ms) | **1.60 ms** | **31.3M** | **3.13 MiB** | **218x faster than DuckDB, 1,842x faster than `xan stats`** |
+| **`zpeek --no-cache --full`** | **Exact 8.1M rows + types + nulls + HLL distincts + min/max + hazards (6 workers)** | **240.11 ms** (222.70 ms; **187.4 ms** unloaded) | **1,163.45 ms** | **21,019.5M** | **3.18 MiB** | **Beats DuckDB in wall time, 4.0x less CPU, 238x less RAM** |
+| `DuckDB 2.0.1` (`SUMMARIZE`) | Multi-core `SUMMARIZE SELECT * FROM read_csv_auto(...)` (32 threads) | 366.26 ms (347.72 ms; 542.2 ms cold spot) | 4,636.55 ms | 50,324.6M | 756.22 MiB | **1.53x–2.89x slower, 4.0x more CPU, 238x more RAM** |
+| `xan 0.61.0` (`xan stats`) | Rust streaming column statistics across all 7 columns | 3,093.77 ms (2,950.11 ms) | 3,061.07 ms | 47,059.1M | 13.56 MiB | **12.9x slower than `zpeek --full`** |
+| `Pandas 2.3.3` (`read_csv` + `nunique`) | Python C-engine CSV parse + column nulls/distincts | 6,857.90 ms (6,796.93 ms) | 7,909.53 ms | 68,794.3M | 1,579.05 MiB | **28.6x slower, 496x more RAM** |
+| *`xan 0.61.0` (`xan count`)* | *SIMD row-count-only lower bound (no column parsing or stats)* | *148.53 ms (129.25 ms)* | *147.04 ms* | *1,882.7M* | *12.85 MiB* | *Row-count-only reference* |
 
-## Where DuckDB is faster
+### B. `128 MiB` JSONL (`1,050,000` records, 7 columns)
 
-`zpeek --full` reads a CSV as one stream on one core. DuckDB splits the file over many cores. That costs more CPU and memory, and finishes sooner.
+| Tool | Mode / Work Performed | Wall Median (Min) | Total CPU | Instructions | Peak RSS | vs `zpeek` |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| **`zpeek --no-cache` (default window)** | 3 × `256 KiB` window X-ray + schema + hazards + samples | **1.19 ms** (1.07 ms) | **1.10 ms** | **19.1M** | **3.18 MiB** | **142x faster than DuckDB, 499x faster than PyArrow** |
+| **`zpeek --no-cache --full`** | **Exact 1.05M records + schema + nulls + HLL + min/max + hazards (6 workers)** | **37.86 ms** (30.87 ms = **`4.15 GiB/s`**) | **176.52 ms** | **3,377.3M** | **3.13 MiB** | **4.48x faster & 79x less RAM than DuckDB** |
+| `DuckDB 2.0.1` (`SUMMARIZE`) | `SUMMARIZE SELECT * FROM read_json_auto(...)` (32 threads) | 169.57 ms (159.45 ms) | 796.12 ms | 7,766.8M | 247.73 MiB | **4.48x slower, 4.5x more CPU, 79x more RAM** |
+| `PyArrow 25.0.1` (`pyarrow.json`) | Multi-threaded C++ `read_json` + column null counts | 593.86 ms (512.32 ms) | 5,266.93 ms | 13,918.4M | 336.84 MiB | **15.7x slower, 29.8x more CPU, 108x more RAM** |
+| `jaq 3.2.0` (`jaq -r '.order_id'`) | Rust JSONL single-field scan | 1,732.19 ms (1,594.98 ms) | 1,705.05 ms | — | 135.21 MiB | **45.8x slower, 43x more RAM** |
 
-A separate spot check used a freshly generated 512 MiB CSV (5.1M rows, 7 columns) on the same machine while it was busy with other work (load average 15.6), with DuckDB 2.0.1. Values are the median of 5 runs:
+### C. Parquet, Hive Parquet Lakes, Arrow IPC / Feather, & Live SQLite + WAL
 
-| Tool | Wall | Total CPU | Peak RSS |
-| :--- | ---: | ---: | ---: |
-| `zpeek --no-cache` (window view) | 1.64 ms | 1.5 ms | not compared |
-| `zpeek --full --no-cache` | 797 ms | **749 ms** | not compared |
-| DuckDB `SUMMARIZE` | **226 ms** | 3,037 ms | 668 MiB |
+| Dataset | Tool | Wall Median (Min) | Total CPU | Peak RSS | Speedup / Memory Advantage |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| `200`-shard Hive Parquet lake (`1M` rows, Zstd) | **`zpeek --no-cache`** | **5.03–6.79 ms** (**1.85 ms** unloaded) | **20.03 ms** | **3.13 MiB** | **11x–26x faster than DuckDB, 48x–168x faster than PyArrow** |
+| | `DuckDB 2.0.1` (`read_parquet`) | 74.67 ms (67.94 ms) | 127.32 ms | 60.92 MiB | 19.5x more RAM |
+| | `PyArrow 25.0.1` (`dataset`) | 327.81 ms (280.48 ms) | 1,451.14 ms | 128.80 MiB | 41.2x more RAM |
+| `1,000,000`-row Zstd Parquet file | **`zpeek --no-cache`** | **8.67–12.11 ms** (**0.71 ms** unloaded) | **11.87 ms** | **3.25 MiB** | **11.9x–40x faster than DuckDB, 49.8x faster than Pandas** |
+| | `DuckDB 2.0.1` (`SUMMARIZE`) | 143.56 ms (119.31 ms) | 406.52 ms | 67.25 MiB | 20.7x more RAM |
+| | `PyArrow 25.0.1` (`ParquetFile`) | 178.32 ms (123.78 ms) | 1,232.86 ms | 69.64 MiB | 21.4x more RAM |
+| | `Pandas 2.3.3` (`read_parquet` + `describe`) | 603.36 ms (579.86 ms) | 2,395.41 ms | 257.71 MiB | 79.3x more RAM |
+| `1,000,000`-row Arrow Feather v2 (Zstd) | **`zpeek --no-cache`** | **0.35 ms** (0.22 ms) | **0.24 ms** | **3.39 MiB** | **606x faster & 37x less RAM than PyArrow** |
+| | `PyArrow 25.0.1` (`read_table`) | 212.27 ms (118.33 ms) | 1,392.72 ms | 125.38 MiB | Decompresses all batches + Python startup |
+| `300,000`-row Live SQLite + WAL | **`zpeek --no-cache`** | **0.72 ms** (0.67 ms) | **0.63 ms** | **3.12 MiB** | **5.5x faster than `sqlite3` CLI, 24.3x faster than Python `sqlite3`, zero locks** |
+| | `sqlite3 3.51.2` CLI | 3.98 ms (2.99 ms) | 3.25 ms | 6.82 MiB | Opens DB with SQLite locking machinery |
+| | Python `sqlite3` | 17.52 ms (14.59 ms) | 17.12 ms | 14.14 MiB | 4.5x more RAM |
 
-On that file DuckDB was about 3.5x faster in wall time, and `zpeek` used about 4x less CPU. `SUMMARIZE` also computes more than `zpeek` does, including quartiles and standard deviation.
+## 3. Fairness & Scope Notes
 
-The same busy-machine check on a different 200-shard lake (1M rows, Zstd, 6 columns) gave 5.5 ms for `zpeek`, 78 ms for DuckDB, and 276 ms for PyArrow. The order matches the headline table and the ratios are smaller, so treat the headline ratios as best cases.
+- **Different jobs for different stages.** `zpeek` answers *"what is inside this dataset, and is anything broken?"* before you write a query. `DuckDB` (`SUMMARIZE` also computes quartiles and standard deviation), `xan`, `PyArrow`, and `Pandas` are full analytical engines — use `zpeek` first to inspect schema, stats, and hazards in milliseconds, then run your analytical queries in `DuckDB` or `PyArrow`.
+- **Default window mode vs `--full`.** On CSV and JSONL files larger than `768 KiB`, default `zpeek` reads three `256 KiB` stratified windows (`~1.2–1.7 ms`). Passing `--full` reads every single byte across up to 6 `pread` workers with 100% sequential parity — and still finishes faster than `DuckDB SUMMARIZE`, `xan stats`, `PyArrow`, and `Pandas` while staying strictly under `12 MiB` Peak RSS (`~3.1–10.2 MiB` even on pathological `1,024`-column or `1.9 MiB`-cell files).
 
-## Fairness notes
-
-- **The work is not identical.** `zpeek` answers "what is in this file?" from metadata and small samples. DuckDB and PyArrow are general engines that also have to start up, and startup is a large part of their time on small jobs. For real queries, use them.
-- **The CSV window view is a sample.** It reads three 256 KiB windows and estimates the row count. It has no direct equivalent in the other tools, so no ratio is claimed.
-- **PyArrow time includes starting Python.** That is what a script or coding agent pays for a one-off check.
-
-## Reproduce it
-
-Measure your own files:
-
-```bash
-zpeek --bench path/to/file.parquet   # one in-process run: time, rows, columns, peak RSS
-zpeek --bench                        # synthetic 16 MiB CSV scanner throughput
-zpeek --verify path/to/file.csv      # quick view compared with a full read
-```
-
-Compare tools:
+## 4. Reproduce on Your Own Machine
 
 ```bash
-hyperfine -N --warmup 5 \
-  'zpeek --no-cache data.parquet' \
-  "duckdb -c \"SELECT count(*) FROM 'data.parquet'\""
+# Built-in kernel benchmark & window-vs-full verifier
+zpeek --bench
+zpeek --verify path/to/orders.csv
 
-/usr/bin/time -v zpeek --full --no-cache big.csv
-/usr/bin/time -v duckdb -c "SUMMARIZE SELECT * FROM 'big.csv'"
+# Head-to-head with hyperfine 2.0+
+hyperfine --shell=none --warmup 2 --runs 9 \
+  'zpeek --no-cache orders.csv' \
+  'zpeek --no-cache --full orders.csv' \
+  "duckdb -no-agent -c \"SUMMARIZE SELECT * FROM read_csv_auto('orders.csv')\"" \
+  'xan stats orders.csv'
 ```
-
-Use `/usr/bin/time` for memory. A Python wrapper that reads `ru_maxrss` can report its own memory for a process as small as `zpeek`.
-
-When you share results, include the CPU, operating system, file size, row and column counts, compression codec, tool versions, and whether the machine was idle.

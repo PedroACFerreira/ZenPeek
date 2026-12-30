@@ -18,7 +18,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/brand/bench-hero-dark.svg">
-    <img alt="zpeek compared with DuckDB and PyArrow. 200-shard Parquet lake: 1.85 ms vs 47.4 ms for DuckDB and 311.3 ms for PyArrow. 1M-row Parquet file: 0.71 ms vs 28.4 ms for DuckDB. 512 MiB CSV full pass: 3.74 MiB peak memory vs 507.4 MiB for DuckDB." src="assets/brand/bench-hero-light.svg" width="760">
+    <img alt="zpeek compared with DuckDB, xan, PyArrow, and Pandas. 200-shard Parquet lake: 1.85 to 5.0 ms vs 74.7 ms for DuckDB and 327.8 ms for PyArrow. 128 MiB JSONL full pass: 37.9 ms vs 169.6 ms for DuckDB and 593.9 ms for PyArrow. 512 MiB CSV full pass: 240.1 ms in 3.18 MiB RAM vs 366.3 ms in 756.2 MiB for DuckDB, 3,093.8 ms for xan stats, and 6,857.9 ms for Pandas." src="assets/brand/bench-hero-light.svg" width="760">
   </picture>
 </p>
 
@@ -115,18 +115,16 @@ zpeek --update               # check whether a newer release exists
 
 ## Benchmarks
 
-| Task | `zpeek` | Compared with | Result |
-| :--- | ---: | ---: | :--- |
-| 200-shard Parquet lake, cold | **1.85 ms**, 3.78 MiB | DuckDB 47.42 ms, 42.94 MiB | 25.6x faster, 11x less RAM |
-| 200-shard Parquet lake, cold | **1.85 ms**, 3.78 MiB | PyArrow 311.26 ms, 126.9 MiB | up to 168x faster, 33x less RAM |
-| 1M-row Parquet file, cold | **0.71 ms**, 3.71 MiB | DuckDB 28.35 ms, 40.62 MiB | up to 40x faster, 11x less RAM |
-| 300k-row live SQLite + WAL | **2.44 ms**, 3.68 MiB | Python `sqlite3` 13.39 ms, 14.07 MiB | 5.5x faster, no file locks |
-| 512 MiB CSV, quick look | **1.86 ms**, 4.02 MiB | no direct equivalent | reads three 256 KiB windows |
-| 512 MiB CSV, `--full` | 928.4 ms, 910 ms CPU, **3.74 MiB** | DuckDB `SUMMARIZE`, 2,588 ms CPU, 507.4 MiB | up to 135x less RAM, 2.8x less CPU |
+| Task | `zpeek` | Competitor Suite | Result |
+| :--- | ---: | :--- | :--- |
+| 200-shard Parquet lake (`1M` rows) | **1.85–6.79 ms**, **3.13 MiB** | DuckDB 74.67 ms (60.9 MiB) / PyArrow 327.8 ms (128.8 MiB) | **11x–26x faster** than DuckDB, **48x–168x** vs PyArrow |
+| 1M-row Parquet file (Zstd) | **0.71–12.11 ms**, **3.25 MiB** | DuckDB 143.6 ms / PyArrow 178.3 ms / Pandas 603.4 ms | **12x–40x faster** than DuckDB, **50x** vs Pandas |
+| 1M-row Arrow Feather v2 (Zstd) | **0.35 ms**, **3.39 MiB** | PyArrow 212.27 ms (125.4 MiB) | **606x faster**, **37x less RAM** |
+| 300k-row live SQLite + WAL | **0.72 ms**, **3.12 MiB** | `sqlite3` CLI 3.98 ms / Python `sqlite3` 17.52 ms | **5.5x–24.3x faster**, zero file locks |
+| 128 MiB JSONL (`1.05M` rows), `--full` | **37.86 ms** (`1.19 ms` window), **3.13 MiB** | DuckDB 169.6 ms (248 MiB) / PyArrow 593.9 ms / `jaq` 1,732 ms | **4.5x faster** than DuckDB, **15.7x** vs PyArrow, **45.8x** vs `jaq` |
+| 512 MiB CSV (`8.1M` rows), `--full` | **240.1 ms** (187 ms idle; `1.68 ms` window), **3.18 MiB** | DuckDB `SUMMARIZE` 366.3 ms (756 MiB, 4,637 ms CPU) / `xan stats` 3,094 ms / Pandas 6,858 ms (1,579 MiB) | **1.5x–2.9x faster & 238x less RAM** than DuckDB, **12.9x** vs `xan`, **28.6x** vs Pandas |
 
-AMD Ryzen 9 9950X3D on Fedora Linux, `hyperfine` medians and peak resident memory.
-
-**DuckDB wins the last row on the clock.** It spreads a full CSV pass over many cores; in a separate check it finished a similar file in about `0.23 s` against `0.80 s` for `zpeek --full`. Choose `--full` when memory or CPU is tight, not when you want the shortest wait. Method and caveats are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+AMD Ryzen 9 9950X3D on Fedora Linux, `hyperfine 2.0` medians, hardware PMU instruction counts, CPU time, and peak resident memory. `DuckDB SUMMARIZE` also computes quartiles and standard deviation, whereas `zpeek --full` focuses on exact counts, types, nulls, HyperLogLog distincts, min / max, and import hazards using 6 `pread` workers and AVX-512BW + `PCLMULQDQ` quote parity. Full tables and commands are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## How it works
 

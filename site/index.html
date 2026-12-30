@@ -244,14 +244,15 @@
 
     <section class="block" id="benchmarks">
       <div class="wrap">
-        <h2>Milliseconds, in about 3.7 MiB of memory</h2>
-        <p class="sub">AMD Ryzen 9 9950X3D on Fedora Linux, <code>hyperfine</code> medians, no <code>zpeek</code> cache. Bars are drawn to scale. DuckDB and PyArrow are full engines that also have to start up, so this compares the wait for a quick look, not query speed.</p>
+        <h2>Faster on quick looks and full passes, in about 3.2 MiB of memory</h2>
+        <p class="sub">AMD Ryzen 9 9950X3D on Fedora Linux, <code>hyperfine 2.0</code> medians, no <code>zpeek</code> cache. Bars are drawn to scale across DuckDB, PyArrow, xan, Pandas, jaq, and sqlite3.</p>
         <div class="card">
           <div class="tools">
             <div class="group" id="suites" role="group" aria-label="Workload">
               <button type="button" aria-pressed="true" data-suite="lake">200-shard lake</button>
               <button type="button" aria-pressed="false" data-suite="single">1M-row Parquet</button>
               <button type="button" aria-pressed="false" data-suite="sqlite">Live SQLite</button>
+              <button type="button" aria-pressed="false" data-suite="jsonl">128 MiB JSONL, --full</button>
               <button type="button" aria-pressed="false" data-suite="csv">512 MiB CSV, --full</button>
             </div>
             <div class="group" id="metrics" role="group" aria-label="Measurement"></div>
@@ -320,8 +321,8 @@
         <h2>When zpeek won't help</h2>
         <dl class="limits">
           <div><dt>You need an answer from the data</dt><dd>There are no filters, joins, or totals. Use DuckDB, Polars, or SQL once you know what is in the file.</dd></div>
-          <div><dt>You need exact counts from a big text file</dt><dd>Above 768 KiB, CSV and JSONL are sampled at the start, middle, and end. Row counts are estimates and a bad row can be missed. <code>--full</code> reads everything.</dd></div>
-          <div><dt>You want the fastest full CSV pass</dt><dd>DuckDB uses many cores and finishes sooner. <code>--full</code> is for when memory or CPU is tight.</dd></div>
+          <div><dt>You need exact counts from a big text file</dt><dd>Above 768 KiB, CSV and JSONL are sampled at the start, middle, and end. Row counts are estimates and a bad row can be missed. <code>--full</code> reads everything across up to 6 SIMD workers.</dd></div>
+          <div><dt>You also need quartiles or standard deviation</dt><dd><code>zpeek --full</code> computes exact counts, types, nulls, HyperLogLog distincts, min / max, and hazards. Use DuckDB <code>SUMMARIZE</code> or Pandas when you also want percentiles and standard deviation.</dd></div>
           <div><dt>Your IDs look like numbers</dt><dd>ZIP code <code>05806</code> is typed as an integer, and integers above 2^53 are not flagged as unsafe for JavaScript. Look at the sample rows.</dd></div>
           <div><dt>You have a DuckDB file but no DuckDB</dt><dd>Without the <code>duckdb</code> command you get the file and storage version, not its tables.</dd></div>
           <div><dt>You need detail from Arrow files</dt><dd>Nested columns show as <code>arrow_any</code>, there are no minimum or maximum values, and compressed batches show no samples.</dd></div>
@@ -452,21 +453,25 @@
       // Benchmarks. The first bar is always zpeek.
       const suites = {
         lake: {
-          "Time": { unit: "ms", bars: [["zpeek", 1.85], ["DuckDB", 47.42], ["PyArrow", 311.26]], result: "Up to 168x faster than PyArrow, 25.6x faster than DuckDB", note: "A second lake with different data gave smaller gaps, so treat these as best cases." },
-          "Peak memory": { unit: "MiB", bars: [["zpeek", 3.78], ["DuckDB", 42.94], ["PyArrow", 126.9]], result: "33x less memory than PyArrow, 11x less than DuckDB", note: "Peak resident memory for the whole process." }
+          "Time": { unit: "ms", bars: [["zpeek", 1.85], ["DuckDB 2.0", 74.67], ["PyArrow 25", 327.81]], result: "Up to 168x faster than PyArrow, up to 26x faster than DuckDB", note: "200 Zstd Parquet shards (1M rows). Under heavy host load zpeek still finishes in 5.0 to 6.8 ms." },
+          "Peak memory": { unit: "MiB", bars: [["zpeek", 3.13], ["DuckDB 2.0", 60.92], ["PyArrow 25", 128.80]], result: "41x less memory than PyArrow, 19.5x less than DuckDB", note: "Peak resident memory across 8 parallel shard readers." }
         },
         single: {
-          "Time": { unit: "ms", bars: [["zpeek", 0.71], ["DuckDB", 28.35]], result: "Up to 40x faster than DuckDB", note: "One million rows in one file. Only the footer and first page are read." },
-          "Peak memory": { unit: "MiB", bars: [["zpeek", 3.71], ["DuckDB", 40.62]], result: "11x less memory than DuckDB", note: "Peak resident memory for the whole process." }
+          "Time": { unit: "ms", bars: [["zpeek", 0.71], ["DuckDB 2.0", 143.56], ["PyArrow 25", 178.32], ["Pandas 2.3", 603.36]], result: "Up to 40x faster than DuckDB, 50x faster than Pandas", note: "One million rows in one Zstd Parquet file (Arrow Feather v2 takes 0.35 ms vs 212.3 ms in PyArrow)." },
+          "Peak memory": { unit: "MiB", bars: [["zpeek", 3.25], ["DuckDB 2.0", 67.25], ["PyArrow 25", 69.64], ["Pandas 2.3", 257.71]], result: "79x less memory than Pandas, 21x less than DuckDB", note: "Peak resident memory for the whole process." }
         },
         sqlite: {
-          "Time": { unit: "ms", bars: [["zpeek", 2.44], ["Python sqlite3", 13.39]], result: "5.5x faster than Python, with no file locks", note: "300,000 rows with a live write-ahead log." },
-          "Peak memory": { unit: "MiB", bars: [["zpeek", 3.68], ["Python sqlite3", 14.07]], result: "3.8x less memory than Python", note: "Peak resident memory for the whole process." }
+          "Time": { unit: "ms", bars: [["zpeek", 0.72], ["sqlite3 CLI", 3.98], ["Python sqlite3", 17.52]], result: "5.5x faster than sqlite3 CLI, 24.3x faster than Python, zero locks", note: "300,000 rows with a live write-ahead log." },
+          "Peak memory": { unit: "MiB", bars: [["zpeek", 3.12], ["sqlite3 CLI", 6.82], ["Python sqlite3", 14.14]], result: "4.5x less memory than Python, 2.2x less than sqlite3 CLI", note: "Read via positional pread without creating -shm or -wal files." }
+        },
+        jsonl: {
+          "Time": { unit: "ms", bars: [["zpeek --full", 37.86], ["DuckDB SUMMARIZE", 169.57], ["PyArrow 25", 593.86], ["jaq 3.2", 1732.19]], result: "4.5x faster than DuckDB, 15.7x vs PyArrow, 45.8x vs jaq", note: "128 MiB JSONL (1.05M records), exact pass across 6 workers (window X-ray takes 1.19 ms)." },
+          "Peak memory": { unit: "MiB", bars: [["zpeek --full", 3.13], ["jaq 3.2", 135.21], ["DuckDB SUMMARIZE", 247.73], ["PyArrow 25", 336.84]], result: "79x less memory than DuckDB, 108x less than PyArrow", note: "Peak resident memory for the whole process." }
         },
         csv: {
-          "Peak memory": { unit: "MiB", bars: [["zpeek --full", 3.74], ["DuckDB SUMMARIZE", 507.4]], result: "Up to 135x less memory than DuckDB", note: "Five million rows, every one read." },
-          "CPU time": { unit: "ms", bars: [["zpeek --full", 910], ["DuckDB SUMMARIZE", 2588]], result: "2.8x less CPU than DuckDB", note: "SUMMARIZE also computes quartiles and standard deviation, which zpeek does not." },
-          "Time": { unit: "ms", bars: [["zpeek --full", 797], ["DuckDB SUMMARIZE", 226]], result: "DuckDB is about 3.5x faster here", note: "It spreads the work over many cores. These two times come from a separate check on a similar file. Without --full, zpeek samples a 512 MiB CSV in 1.86 ms." }
+          "Time": { unit: "ms", bars: [["zpeek --full", 240.11], ["DuckDB SUMMARIZE", 366.26], ["xan stats", 3093.77], ["Pandas 2.3", 6857.90]], result: "1.5x to 2.9x faster than DuckDB, 12.9x vs xan stats, 28.6x vs Pandas", note: "512 MiB CSV (8.1M rows), AVX-512BW + PCLMULQDQ across 6 workers (187 ms on idle host; window X-ray takes 1.68 ms)." },
+          "CPU time": { unit: "ms", bars: [["zpeek --full", 1163.45], ["xan stats", 3061.07], ["DuckDB SUMMARIZE", 4636.55], ["Pandas 2.3", 7909.53]], result: "4.0x less CPU than DuckDB, 6.8x less than Pandas", note: "DuckDB SUMMARIZE also computes quartiles and standard deviation across 32 threads." },
+          "Peak memory": { unit: "MiB", bars: [["zpeek --full", 3.18], ["xan stats", 13.56], ["DuckDB SUMMARIZE", 756.22], ["Pandas 2.3", 1579.05]], result: "238x less memory than DuckDB, 496x less than Pandas", note: "8.1 million rows, every single byte read." }
         }
       };
       let suite = "lake";

@@ -1017,3 +1017,168 @@ for idx in range(1, 40):
         );
     }
 }
+
+#[test]
+fn round7_parallel_csv_and_jsonl_full_exact_bijection_with_sequential() {
+    let scratch = TestScratchDir::new("r7_par_bijection");
+
+    // 1. Nasty >= 2.6 MiB CSV with UTF-8 BOM, multi-chunk quoted newlines, escaped `""`,
+    //    ragged rows in multiple stripes, ISO timestamps, scientific floats, sentinels, CRLF/LF mix, and no trailing LF!
+    let csv_p = scratch.path().join("tricky.csv");
+    let mut csv_bytes: Vec<u8> = vec![0xEF, 0xBB, 0xBF];
+    csv_bytes.extend_from_slice(b"id,ts,amount,note,flag,tag\r\n");
+    let mut r = 0u32;
+    while csv_bytes.len() < 2_700_000 {
+        r += 1;
+        if r == 50 || r == 9_000 || r == 25_000 {
+            // Ragged row across early, middle, and late stripes!
+            csv_bytes.extend_from_slice(format!("{r},2026-12-30T11:00:00Z,10.5\n").as_bytes());
+        } else if r % 1_500 == 0 {
+            // Multiline quoted cell with escaped `""` crossing 256 KiB boundaries
+            let big_note = "lineA \"\"quoted\"\" text\nlineB µs check\n".repeat(40);
+            csv_bytes.extend_from_slice(
+                format!("{r},2026-12-30T11:05:00Z,1.25e-3,\"{big_note}\",true,grp-{}\n", r % 17)
+                    .as_bytes(),
+            );
+        } else if r % 97 == 0 {
+            csv_bytes.extend_from_slice(
+                format!("{r},2026-12-30T11:10:00Z,N/A,plain,false,grp-{}\n", r % 17).as_bytes(),
+            );
+        } else {
+            csv_bytes.extend_from_slice(
+                format!(
+                    "{r},2026-12-30T11:{:02}:{:02}Z,{}.{:02},\"ok-{}\",true,grp-{}\n",
+                    (r / 60) % 60,
+                    r % 60,
+                    r % 10_000,
+                    r % 100,
+                    r % 31,
+                    r % 17
+                )
+                .as_bytes(),
+            );
+        }
+    }
+    // Final unterminated row (no trailing `\n`)!
+    csv_bytes.extend_from_slice(b"999999,2026-12-30T23:59:59Z,42.50,tail_eof,false,grp-0");
+    fs::write(&csv_p, &csv_bytes).unwrap();
+
+    let par_csv = zenpeek::tabular::xray_csv_file(&csv_p, b',', true).unwrap();
+    let mut seq_f = fs::File::open(&csv_p).unwrap();
+    let seq_csv = zenpeek::tabular::xray_csv_streaming(
+        csv_p.display().to_string(),
+        "tricky".to_string(),
+        csv_bytes.len() as u64,
+        &mut seq_f,
+        Some(b','),
+        true,
+    )
+    .unwrap();
+
+    assert_eq!(par_csv.tables[0].row_count, seq_csv.tables[0].row_count);
+    assert_eq!(par_csv.tables[0].sample_rows, seq_csv.tables[0].sample_rows);
+    for (pc, sc) in par_csv.tables[0].columns.iter().zip(&seq_csv.tables[0].columns) {
+        assert_eq!(pc.name, sc.name);
+        assert_eq!(pc.data_type, sc.data_type);
+        assert_eq!(pc.null_count, sc.null_count);
+        assert_eq!(pc.approx_distinct, sc.approx_distinct);
+        assert_eq!(pc.min_val, sc.min_val);
+        assert_eq!(pc.max_val, sc.max_val);
+    }
+    let par_hz: Vec<_> =
+        par_csv.hazards.iter().map(|h| (&h.code, &h.location, &h.message)).collect();
+    let seq_hz: Vec<_> =
+        seq_csv.hazards.iter().map(|h| (&h.code, &h.location, &h.message)).collect();
+    assert_eq!(par_hz, seq_hz, "parallel CSV hazards + line numbers must match sequential 1:1");
+
+    // 2. Nasty >= 2.6 MiB JSONL with BOM, out-of-order keys, SCHEMA_DRIFT, LONE_SURROGATE in middle stripe,
+    //    > 512 KiB monster line in later stripe, and trailing EOF record without `\n`!
+    let jl_p = scratch.path().join("tricky.jsonl");
+    let mut jl_bytes: Vec<u8> = vec![0xEF, 0xBB, 0xBF];
+    let mut j = 0u32;
+    while jl_bytes.len() < 2_700_000 {
+        j += 1;
+        if j == 12_000 {
+            jl_bytes.extend_from_slice(
+                b"{\"id\":12000,\"bad\":\"surrogate \\uD800 here\",\"score\":1.5,\"ok\":true}\n",
+            );
+        } else if j == 18_000 {
+            let big = "x".repeat(540 * 1024);
+            jl_bytes.extend_from_slice(format!("{{\"id\":18000,\"blob\":\"{big}\"}}\n").as_bytes());
+        } else if j % 2 == 0 {
+            // Reversed key order to exercise out-of-order bucket lookup + merge!
+            jl_bytes.extend_from_slice(
+                format!(
+                    "{{\"ok\":false,\"score\":{}.25,\"tag\":\"t-{}\",\"id\":{j}}}\n",
+                    j % 500,
+                    j % 29
+                )
+                .as_bytes(),
+            );
+        } else {
+            jl_bytes.extend_from_slice(
+                format!(
+                    "{{\"id\":{j},\"tag\":\"t-{}\",\"score\":{},\"ok\":true}}\n",
+                    j % 29,
+                    if j == 777 { "\"drift\"".to_string() } else { format!("{}.75", j % 500) }
+                )
+                .as_bytes(),
+            );
+        }
+    }
+    jl_bytes.extend_from_slice(b"{\"id\":999999,\"tag\":\"eof\",\"score\":9.5,\"ok\":true}");
+    fs::write(&jl_p, &jl_bytes).unwrap();
+
+    let par_jl = zenpeek::jsonl::xray_jsonl_file(&jl_p, true).unwrap();
+    let mut seq_jf = fs::File::open(&jl_p).unwrap();
+    let seq_jl = zenpeek::jsonl::xray_jsonl_reader(
+        jl_p.display().to_string(),
+        jl_bytes.len() as u64,
+        &mut seq_jf,
+        true,
+    )
+    .unwrap();
+
+    assert_eq!(par_jl.tables[0].row_count, seq_jl.tables[0].row_count);
+    assert_eq!(par_jl.tables[0].sample_rows, seq_jl.tables[0].sample_rows);
+    for (pc, sc) in par_jl.tables[0].columns.iter().zip(&seq_jl.tables[0].columns) {
+        assert_eq!(pc.name, sc.name);
+        assert_eq!(pc.data_type, sc.data_type);
+        assert_eq!(pc.null_count, sc.null_count);
+        assert_eq!(pc.approx_distinct, sc.approx_distinct);
+        assert_eq!(pc.min_val, sc.min_val);
+        assert_eq!(pc.max_val, sc.max_val);
+    }
+    let par_jhz: Vec<_> =
+        par_jl.hazards.iter().map(|h| (&h.code, &h.location, &h.message)).collect();
+    let seq_jhz: Vec<_> =
+        seq_jl.hazards.iter().map(|h| (&h.code, &h.location, &h.message)).collect();
+    assert_eq!(par_jhz, seq_jhz, "parallel JSONL hazards + line numbers must match sequential 1:1");
+
+    // 3. Multi-stripe unterminated EOF CSV record + IEEE-754 exact `fast_parse_simple_f64` (`99.99`, `3.3`)!
+    let eof_csv_p = scratch.path().join("multi_stripe_eof.csv");
+    let mut eof_csv = b"id,price,ratio\n".to_vec();
+    for k in 1..=25_000u32 {
+        eof_csv.extend_from_slice(format!("{k},99.99,3.3\n").as_bytes());
+    }
+    // Unterminated final record > 200 KiB spanning into the final stripe without trailing `\n`!
+    eof_csv.extend_from_slice(b"999999,99.99,\"unclosed_");
+    eof_csv.extend(core::iter::repeat_n(b'z', 220 * 1024));
+    fs::write(&eof_csv_p, &eof_csv).unwrap();
+    let par_eof = zenpeek::tabular::xray_csv_file(&eof_csv_p, b',', true).unwrap();
+    let mut seq_ef = fs::File::open(&eof_csv_p).unwrap();
+    let seq_eof = zenpeek::tabular::xray_csv_streaming(
+        eof_csv_p.display().to_string(),
+        "CSV".to_string(),
+        eof_csv.len() as u64,
+        &mut seq_ef,
+        Some(b','),
+        true,
+    )
+    .unwrap();
+    assert_eq!(par_eof.tables[0].row_count, seq_eof.tables[0].row_count);
+    assert_eq!(par_eof.tables[0].columns[1].min_val, seq_eof.tables[0].columns[1].min_val);
+    assert_eq!(par_eof.tables[0].columns[1].max_val, seq_eof.tables[0].columns[1].max_val);
+    assert_eq!(par_eof.tables[0].columns[2].min_val, seq_eof.tables[0].columns[2].min_val);
+    assert!(par_eof.hazards.iter().any(|h| h.code == "UNCLOSED_QUOTE"));
+}

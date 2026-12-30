@@ -19,7 +19,7 @@ use crate::{
 };
 
 const MAGIC: &[u8; 8] = b"ZPEEKID1";
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const DEFAULT_MAX_CACHE_MB: u64 = 256;
 const MAX_CACHE_FILE_BYTES: u64 = 4 * 1024 * 1024;
 

@@ -9,14 +9,19 @@ use std::{
 use flate2::read::MultiGzDecoder;
 
 use crate::{
-    auth::fast_hash64,
+    auth::rapid_hash64,
     hazards::{DataHazard, sniff_csv_delimiter},
-    simd::{ByteHazards, scan_byte_hazards, scan_byte_hazards_with_seam, scan_csv_records_ex},
+    simd::{
+        ByteHazards, count_quotes_simd, scan_byte_hazards, scan_byte_hazards_with_seam,
+        scan_csv_records_ex, scan_csv_records_reuse,
+    },
     sketch::{ColumnXray, DatasetXray, Hll10, TableXray},
     sys::{clamp_cell_str, open_regular_ro, pread_full},
 };
 
 const WINDOW_BYTES: usize = 256 * 1024;
+const FULL_BUF_BYTES: usize = 512 * 1024;
+const PARALLEL_CSV_MIN_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_CSV_COLS: usize = 1024;
 const MAX_HLL_COLS: usize = 256;
 
@@ -128,7 +133,7 @@ impl<R: Read> Read for MultiZstdReader<R> {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct ColProfile {
     name: String,
     non_null: u64,
@@ -144,40 +149,78 @@ struct ColProfile {
     max_int: Option<i64>,
     min_num: Option<f64>,
     max_num: Option<f64>,
-    min_str: Option<String>,
-    max_str: Option<String>,
+    has_str_minmax: bool,
+    min_str_len: u8,
+    min_str_buf: [u8; 64],
+    max_str_len: u8,
+    max_str_buf: [u8; 64],
     max_cell_bytes: usize,
     hll: Option<Box<Hll10>>,
+}
+
+impl Default for ColProfile {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            non_null: 0,
+            null_empty: 0,
+            sentinel_nulls: 0,
+            sentinel_example: None,
+            int_ok: 0,
+            float_ok: 0,
+            bool_ok: 0,
+            iso_date_ok: 0,
+            string_other: 0,
+            min_int: None,
+            max_int: None,
+            min_num: None,
+            max_num: None,
+            has_str_minmax: false,
+            min_str_len: 0,
+            min_str_buf: [0u8; 64],
+            max_str_len: 0,
+            max_str_buf: [0u8; 64],
+            max_cell_bytes: 0,
+            hll: None,
+        }
+    }
 }
 
 impl ColProfile {
     #[inline]
     fn observe(&mut self, raw_cell: &[u8], track_hll: bool) {
-        // Zero-UTF8-validation byte-slice fast path (handles 99.999% of unquoted and simple `"..."` cells!)
-        let mut unescaped_buf: Vec<u8> = Vec::new();
         let b: &[u8] =
             if raw_cell.len() >= 2 && raw_cell[0] == b'"' && raw_cell[raw_cell.len() - 1] == b'"' {
                 let inner = &raw_cell[1..raw_cell.len() - 1];
                 if memchr::memchr(b'"', inner).is_some() {
-                    unescaped_buf.reserve(inner.len());
-                    let mut k = 0usize;
-                    while k < inner.len() {
-                        if inner[k] == b'"' && inner.get(k + 1) == Some(&b'"') {
-                            unescaped_buf.push(b'"');
-                            k += 2;
-                        } else {
-                            unescaped_buf.push(inner[k]);
-                            k += 1;
-                        }
-                    }
-                    unescaped_buf.as_slice()
-                } else {
-                    inner
+                    self.observe_escaped_quoted(inner, track_hll);
+                    return;
                 }
+                inner
             } else {
                 raw_cell
             };
+        self.observe_unescaped_bytes(b, track_hll);
+    }
 
+    #[cold]
+    fn observe_escaped_quoted(&mut self, inner: &[u8], track_hll: bool) {
+        let mut unescaped_buf = Vec::with_capacity(inner.len());
+        let mut k = 0usize;
+        while k < inner.len() {
+            if inner[k] == b'"' && inner.get(k + 1) == Some(&b'"') {
+                unescaped_buf.push(b'"');
+                k += 2;
+            } else {
+                unescaped_buf.push(inner[k]);
+                k += 1;
+            }
+        }
+        self.observe_unescaped_bytes(&unescaped_buf, track_hll);
+    }
+
+    #[inline(always)]
+    fn observe_unescaped_bytes(&mut self, b: &[u8], track_hll: bool) {
         if b.len() > self.max_cell_bytes {
             self.max_cell_bytes = b.len();
         }
@@ -196,10 +239,22 @@ impl ColProfile {
 
         self.non_null += 1;
         if track_hll && let Some(ref mut hll) = self.hll {
-            hll.insert_hash(fast_hash64(tb));
+            hll.insert_hash(rapid_hash64(tb));
         }
 
-        if matches!(tb[0], b'0'..=b'9' | b'+' | b'-' | b'.') {
+        let b0 = tb[0];
+        if matches!(b0, b'0'..=b'9' | b'+' | b'-' | b'.') {
+            // Fast-reject ISO-8601 dates/timestamps (`2026-12-29...`) before numeric parsing!
+            if b0.is_ascii_digit()
+                && tb.len() >= 10
+                && tb[4] == b'-'
+                && tb[7] == b'-'
+                && looks_like_iso_date_or_ts(tb)
+            {
+                self.iso_date_ok += 1;
+                self.record_str_minmax(tb);
+                return;
+            }
             if let Some(iv) = fast_parse_i64(tb) {
                 self.int_ok += 1;
                 self.float_ok += 1;
@@ -210,36 +265,92 @@ impl ColProfile {
                 self.max_num = Some(self.max_num.map_or(fv, |c| c.max(fv)));
                 return;
             }
-            if let Some(fv) = fast_parse_simple_f64(tb).or_else(|| {
-                core::str::from_utf8(tb)
-                    .ok()
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .filter(|v| v.is_finite())
-            }) {
+            if let Some(fv) = fast_parse_f64_bytes(tb) {
                 self.float_ok += 1;
                 self.min_num = Some(self.min_num.map_or(fv, |c| c.min(fv)));
                 self.max_num = Some(self.max_num.map_or(fv, |c| c.max(fv)));
                 return;
             }
+            self.string_other += 1;
+            self.record_str_minmax(tb);
+            return;
         }
+
         if matches!(tb, b"true" | b"false" | b"TRUE" | b"FALSE" | b"True" | b"False") {
             self.bool_ok += 1;
             return;
         }
-        if looks_like_iso_date_or_ts(tb) {
-            self.iso_date_ok += 1;
-        } else {
-            self.string_other += 1;
-        }
+        self.string_other += 1;
+        self.record_str_minmax(tb);
+    }
 
+    #[inline(always)]
+    fn record_str_minmax(&mut self, tb: &[u8]) {
         if tb.len() <= 64 {
-            if self.min_str.as_ref().is_none_or(|c| tb < c.as_bytes()) {
-                self.min_str = Some(String::from_utf8_lossy(tb).into_owned());
-            }
-            if self.max_str.as_ref().is_none_or(|c| tb > c.as_bytes()) {
-                self.max_str = Some(String::from_utf8_lossy(tb).into_owned());
+            if !self.has_str_minmax {
+                self.min_str_buf[..tb.len()].copy_from_slice(tb);
+                self.min_str_len = tb.len() as u8;
+                self.max_str_buf[..tb.len()].copy_from_slice(tb);
+                self.max_str_len = tb.len() as u8;
+                self.has_str_minmax = true;
+            } else {
+                if tb < &self.min_str_buf[..self.min_str_len as usize] {
+                    self.min_str_buf[..tb.len()].copy_from_slice(tb);
+                    self.min_str_len = tb.len() as u8;
+                }
+                if tb > &self.max_str_buf[..self.max_str_len as usize] {
+                    self.max_str_buf[..tb.len()].copy_from_slice(tb);
+                    self.max_str_len = tb.len() as u8;
+                }
             }
         }
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.non_null += other.non_null;
+        self.null_empty += other.null_empty;
+        self.sentinel_nulls += other.sentinel_nulls;
+        if self.sentinel_example.is_none() {
+            self.sentinel_example = other.sentinel_example;
+        }
+        self.int_ok += other.int_ok;
+        self.float_ok += other.float_ok;
+        self.bool_ok += other.bool_ok;
+        self.iso_date_ok += other.iso_date_ok;
+        self.string_other += other.string_other;
+        if let Some(v) = other.min_int {
+            self.min_int = Some(self.min_int.map_or(v, |c| c.min(v)));
+        }
+        if let Some(v) = other.max_int {
+            self.max_int = Some(self.max_int.map_or(v, |c| c.max(v)));
+        }
+        if let Some(v) = other.min_num {
+            self.min_num = Some(self.min_num.map_or(v, |c| c.min(v)));
+        }
+        if let Some(v) = other.max_num {
+            self.max_num = Some(self.max_num.map_or(v, |c| c.max(v)));
+        }
+        if other.has_str_minmax {
+            self.record_str_minmax(&other.min_str_buf[..other.min_str_len as usize]);
+            self.record_str_minmax(&other.max_str_buf[..other.max_str_len as usize]);
+        }
+        if other.max_cell_bytes > self.max_cell_bytes {
+            self.max_cell_bytes = other.max_cell_bytes;
+        }
+        if let (Some(dst_h), Some(src_h)) = (&mut self.hll, &other.hll) {
+            dst_h.merge(src_h);
+        }
+    }
+
+    fn min_max_strings(&self) -> (Option<String>, Option<String>) {
+        if !self.has_str_minmax {
+            return (None, None);
+        }
+        let smin =
+            String::from_utf8_lossy(&self.min_str_buf[..self.min_str_len as usize]).into_owned();
+        let smax =
+            String::from_utf8_lossy(&self.max_str_buf[..self.max_str_len as usize]).into_owned();
+        (Some(smin), Some(smax))
     }
 
     fn inferred_type(&self) -> &'static str {
@@ -295,17 +406,53 @@ fn is_null_like_sentinel_bytes(tb: &[u8]) -> bool {
 }
 
 #[inline]
+pub(crate) fn fast_parse_f64_bytes(tb: &[u8]) -> Option<f64> {
+    if let Some(v) = fast_parse_simple_f64(tb) {
+        return Some(v);
+    }
+    // Only invoke slow `dec2flt` if EVERY byte is a valid ASCII float character (`0-9 . + - e E`)!
+    // Never waste `dec2flt` cycles on UUIDs (`42a8f9...`), dates (`2026/12/29`), or versions (`1.2.3`)!
+    if tb.is_empty() {
+        return None;
+    }
+    let mut dots = 0u8;
+    let mut exps = 0u8;
+    for &c in tb {
+        if c.is_ascii_digit() || matches!(c, b'+' | b'-') {
+            continue;
+        } else if c == b'.' {
+            dots += 1;
+            if dots > 1 || exps > 0 {
+                return None;
+            }
+        } else if matches!(c, b'e' | b'E') {
+            exps += 1;
+            if exps > 1 {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    // SAFETY: every byte of `tb` was just verified to be ASCII (`0-9 . + - e E`)!
+    let s = unsafe { core::str::from_utf8_unchecked(tb) };
+    s.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+#[inline]
 fn fast_parse_simple_f64(b: &[u8]) -> Option<f64> {
-    const POW10_NEG: [f64; 10] = [1.0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9];
+    const POW10_POS: [f64; 13] =
+        [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12];
     let (neg, body) = match b.first()? {
         b'-' => (true, &b[1..]),
         b'+' => (false, &b[1..]),
         _ => (false, b),
     };
-    if body.len() < 2 || body.len() > 15 {
+    if body.len() < 2 || body.len() > 16 {
         return None;
     }
     let mut mant = 0u64;
+    let mut total_digits = 0usize;
     let mut frac_digits: Option<usize> = None;
     for &c in body {
         if c == b'.' {
@@ -319,21 +466,22 @@ fn fast_parse_simple_f64(b: &[u8]) -> Option<f64> {
                 return None;
             }
             mant = mant * 10 + u64::from(d);
+            total_digits += 1;
             if let Some(ref mut fd) = frac_digits {
                 *fd += 1;
             }
         }
     }
     let fd = frac_digits?;
-    if fd >= POW10_NEG.len() {
+    if total_digits == 0 || total_digits > 15 || fd >= POW10_POS.len() {
         return None;
     }
-    let v = (mant as f64) * POW10_NEG[fd];
+    let v = (mant as f64) / POW10_POS[fd];
     Some(if neg { -v } else { v })
 }
 
 #[inline]
-fn fast_parse_i64(b: &[u8]) -> Option<i64> {
+pub(crate) fn fast_parse_i64(b: &[u8]) -> Option<i64> {
     let (neg, mut digits) = match b.first()? {
         b'-' => (true, &b[1..]),
         b'+' => (false, &b[1..]),
@@ -401,6 +549,12 @@ fn format_name_for_delim(delim: u8) -> &'static str {
 
 pub fn xray_csv_file(path: &Path, delim_hint: u8, full_scan: bool) -> io::Result<DatasetXray> {
     let (file, stamp) = open_regular_ro(path)?;
+    if full_scan
+        && stamp.size >= PARALLEL_CSV_MIN_BYTES
+        && let Some(xr) = xray_csv_parallel_full(path, &file, stamp.size, delim_hint)?
+    {
+        return Ok(xr);
+    }
     if full_scan || stamp.size <= (WINDOW_BYTES * 3) as u64 {
         let mut rdr = file;
         return xray_csv_streaming(
@@ -551,6 +705,572 @@ pub fn xray_csv_file(path: &Path, delim_hint: u8, full_scan: bool) -> io::Result
         sample_rows,
         hazards,
     )
+}
+
+struct CsvWorkerOut {
+    profiles: Vec<ColProfile>,
+    sample_rows: Vec<Vec<String>>,
+    ragged: Vec<(u64, usize)>,
+    raw_records: u64,
+    data_rows: u64,
+    hz: ByteHazards,
+    unclosed_eof: bool,
+    overflow_2m: bool,
+}
+
+fn find_first_unquoted_record_after_buf(
+    file: &std::fs::File,
+    start_off: u64,
+    file_size: u64,
+    mut in_q: bool,
+    buf: &mut [u8],
+) -> io::Result<u64> {
+    let mut pos = start_off;
+    while pos < file_size {
+        let want = ((file_size - pos).min(buf.len() as u64)) as usize;
+        let got = pread_full(file, &mut buf[..want], pos)?;
+        if got == 0 {
+            return Ok(pos);
+        }
+        let chunk = &buf[..got];
+        if let Some(rel_end) = first_csv_record_end(chunk, in_q) {
+            return Ok(pos + rel_end as u64);
+        }
+        if (count_quotes_simd(chunk) & 1) != 0 {
+            in_q = !in_q;
+        }
+        pos += got as u64;
+    }
+    Ok(file_size)
+}
+
+fn xray_csv_parallel_full(
+    path: &Path,
+    file: &std::fs::File,
+    file_size: u64,
+    delim: u8,
+) -> io::Result<Option<DatasetXray>> {
+    let mut head = vec![0u8; FULL_BUF_BYTES];
+    let n_head = pread_full(file, &mut head, 0)?;
+    if n_head == 0 {
+        return Ok(None);
+    }
+    head.truncate(n_head);
+
+    let mut hazards = Vec::new();
+    let bom_skip = if head.starts_with(&[0xef, 0xbb, 0xbf]) {
+        hazards.push(DataHazard::warn(
+            "BOM_PREFIX",
+            "offset:0",
+            "UTF-8 BOM (`EF BB BF`) prefix on header row",
+        ));
+        3usize
+    } else {
+        0usize
+    };
+
+    let Some(hdr_rel_end) = first_csv_record_end(&head[bom_skip..], false) else {
+        return Ok(None);
+    };
+    let hdr_slice = &head[bom_skip..bom_skip + hdr_rel_end];
+    let mut hz_bytes = scan_byte_hazards(hdr_slice, bom_skip as u64, false);
+
+    let mut base_profiles: Vec<ColProfile> = Vec::new();
+    let mut expected_ncols = 0usize;
+    let _ = scan_csv_records_ex(hdr_slice, delim, false, |row, delims, total_delims| {
+        if base_profiles.is_empty() {
+            expected_ncols = total_delims + 1;
+            base_profiles = build_headers_from_row(row, delims, total_delims, true, &mut hazards);
+        }
+    });
+    if base_profiles.is_empty() {
+        return Ok(None);
+    }
+
+    let data_off = (bom_skip + hdr_rel_end) as u64;
+    drop(head);
+    if file_size <= data_off {
+        record_byte_hazards(&hz_bytes, &mut hazards);
+        return finalize_csv_xray(
+            path.display().to_string(),
+            path.file_stem().and_then(|s| s.to_str()).unwrap_or("csv").to_string(),
+            format_name_for_delim(delim),
+            file_size,
+            Some(0),
+            true,
+            0,
+            "full_scan",
+            true,
+            base_profiles,
+            Vec::new(),
+            hazards,
+        )
+        .map(Some);
+    }
+
+    let data_bytes = file_size - data_off;
+    let prof_vec_bytes: usize = base_profiles
+        .iter()
+        .map(|p| core::mem::size_of::<ColProfile>() + 1024 + p.name.capacity())
+        .sum();
+    let max_by_prof = ((1536 * 1024) / prof_vec_bytes.max(1)).min(6);
+    if max_by_prof < 2 {
+        return Ok(None);
+    }
+    let max_stripes = (data_bytes / (WINDOW_BYTES as u64)).max(1) as usize;
+    let n_workers = crate::sys::effective_worker_threads(max_by_prof, max_stripes.min(max_by_prof));
+    if n_workers <= 1 {
+        return Ok(None);
+    }
+
+    let mut raw_s = Vec::with_capacity(n_workers + 1);
+    for w in 0..n_workers {
+        raw_s.push(data_off + ((data_bytes as u128 * w as u128) / (n_workers as u128)) as u64);
+    }
+    raw_s.push(file_size);
+
+    // Single 8-thread pool with `Barrier` reusing ONE `256 KiB` buffer per worker across Pass 1 & Pass 2 (< 8 MiB Peak RSS!)
+    let stripe_quotes: Vec<core::sync::atomic::AtomicU64> =
+        (0..n_workers).map(|_| core::sync::atomic::AtomicU64::new(0)).collect();
+    let rec_bounds: Vec<core::sync::atomic::AtomicU64> =
+        (0..=n_workers).map(|_| core::sync::atomic::AtomicU64::new(0)).collect();
+    rec_bounds[0].store(data_off, core::sync::atomic::Ordering::Relaxed);
+    rec_bounds[n_workers].store(file_size, core::sync::atomic::Ordering::Relaxed);
+    let pass1_failed = core::sync::atomic::AtomicBool::new(false);
+    let barrier = std::sync::Barrier::new(n_workers);
+    let start_gate = (std::sync::Mutex::new((false, false)), std::sync::Condvar::new());
+
+    let mut worker_outs: Vec<CsvWorkerOut> = Vec::with_capacity(n_workers);
+    let mut scan_err: Option<io::Error> = None;
+    let mut scan_spawn_failed = false;
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(n_workers);
+        for w in 0..n_workers {
+            let mut profs = base_profiles.clone();
+            let raw_s_ref = &raw_s;
+            let sq_ref = &stripe_quotes;
+            let rb_ref = &rec_bounds;
+            let p1_fail_ref = &pass1_failed;
+            let bar_ref = &barrier;
+            let gate_ref = &start_gate;
+            match std::thread::Builder::new().stack_size(512 * 1024).spawn_scoped(
+                scope,
+                move || -> io::Result<CsvWorkerOut> {
+                    {
+                        let mut st = gate_ref.0.lock().unwrap();
+                        while !st.0 && !st.1 {
+                            st = gate_ref.1.wait(st).unwrap();
+                        }
+                        if st.1 {
+                            return Ok(CsvWorkerOut {
+                                profiles: profs,
+                                sample_rows: Vec::new(),
+                                ragged: Vec::new(),
+                                raw_records: 0,
+                                data_rows: 0,
+                                hz: ByteHazards::default(),
+                                unclosed_eof: false,
+                                overflow_2m: false,
+                            });
+                        }
+                    }
+                    let mut buf = vec![0u8; 128 * 1024];
+
+                    // Pass 1: SIMD quote popcount on stripes `0 .. n_workers - 1`
+                    let mut p1_err: Option<io::Error> = None;
+                    if w + 1 < n_workers {
+                        let s0 = raw_s_ref[w];
+                        let s1 = raw_s_ref[w + 1];
+                        let mut pos = s0;
+                        let mut q = 0u64;
+                        while pos < s1 {
+                            let want = ((s1 - pos).min(buf.len() as u64)) as usize;
+                            match pread_full(file, &mut buf[..want], pos) {
+                                Ok(0) => break,
+                                Ok(got) => {
+                                    q += count_quotes_simd(&buf[..got]);
+                                    pos += got as u64;
+                                }
+                                Err(e) => {
+                                    p1_fail_ref.store(true, core::sync::atomic::Ordering::Release);
+                                    p1_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        sq_ref[w].store(q, core::sync::atomic::Ordering::Release);
+                    }
+                    bar_ref.wait();
+
+                    if w == 0 && !p1_fail_ref.load(core::sync::atomic::Ordering::Acquire) {
+                        let mut cum_q = 0u64;
+                        let mut prev_b = data_off;
+                        for k in 1..n_workers {
+                            cum_q += sq_ref[k - 1].load(core::sync::atomic::Ordering::Acquire);
+                            let in_q = (cum_q & 1) != 0;
+                            match find_first_unquoted_record_after_buf(
+                                file,
+                                raw_s_ref[k],
+                                file_size,
+                                in_q,
+                                &mut buf[..64 * 1024],
+                            ) {
+                                Ok(bound) => {
+                                    prev_b = bound.max(prev_b);
+                                    rb_ref[k].store(prev_b, core::sync::atomic::Ordering::Release);
+                                }
+                                Err(e) => {
+                                    p1_fail_ref.store(true, core::sync::atomic::Ordering::Release);
+                                    p1_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    bar_ref.wait();
+
+                    if let Some(e) = p1_err {
+                        return Err(e);
+                    }
+                    if p1_fail_ref.load(core::sync::atomic::Ordering::Acquire) {
+                        return Ok(CsvWorkerOut {
+                            profiles: profs,
+                            sample_rows: Vec::new(),
+                            ragged: Vec::new(),
+                            raw_records: 0,
+                            data_rows: 0,
+                            hz: ByteHazards::default(),
+                            unclosed_eof: false,
+                            overflow_2m: false,
+                        });
+                    }
+
+                    let b0 = rb_ref[w].load(core::sync::atomic::Ordering::Acquire);
+                    let b1 = rb_ref[w + 1].load(core::sync::atomic::Ordering::Acquire);
+                    let is_last = b1 == file_size;
+                    let mut out = CsvWorkerOut {
+                        profiles: Vec::new(),
+                        sample_rows: Vec::new(),
+                        ragged: Vec::new(),
+                        raw_records: 0,
+                        data_rows: 0,
+                        hz: ByteHazards::default(),
+                        unclosed_eof: false,
+                        overflow_2m: false,
+                    };
+                    if b0 >= b1 {
+                        out.profiles = profs;
+                        return Ok(out);
+                    }
+                    let mut carry: Vec<u8> = Vec::new();
+                    let mut delims: Vec<usize> = Vec::with_capacity(64);
+                    let mut pos = b0;
+                    let mut utf8_rem = [0u8; 3];
+                    let mut utf8_rem_len = 0usize;
+                    let mut prev_cr = false;
+                    let mut last_unclosed = false;
+                    let mut reached_eof_early = false;
+
+                    while pos < b1 {
+                        let want = ((b1 - pos).min(buf.len() as u64)) as usize;
+                        let got = pread_full(file, &mut buf[..want], pos)?;
+                        if got == 0 {
+                            reached_eof_early = true;
+                            break;
+                        }
+                        let slice = &buf[..got];
+                        let (hz_chunk, (next_rem, next_rem_len)) = scan_byte_hazards_with_seam(
+                            slice,
+                            pos,
+                            &utf8_rem[..utf8_rem_len],
+                            true,
+                            prev_cr,
+                        );
+                        utf8_rem = next_rem;
+                        utf8_rem_len = next_rem_len;
+                        prev_cr = slice.last() == Some(&b'\r');
+                        out.hz.merge(&hz_chunk);
+                        pos += got as u64;
+
+                        let mut on_row = |row: &[u8], d_pos: &[usize], total_delims: usize| {
+                            out.raw_records += 1;
+                            if row.is_empty() && total_delims == 0 {
+                                return;
+                            }
+                            out.data_rows += 1;
+                            let ncols = total_delims + 1;
+                            if expected_ncols > 0 && ncols != expected_ncols && out.ragged.len() < 3
+                            {
+                                out.ragged.push((out.raw_records, ncols));
+                            }
+                            let collect_sample =
+                                out.sample_rows.len() < 3 && ncols == expected_ncols;
+                            let mut srow = if collect_sample {
+                                Vec::with_capacity(profs.len())
+                            } else {
+                                Vec::new()
+                            };
+                            let mut start = 0usize;
+                            for (idx, &dpos) in d_pos
+                                .iter()
+                                .chain(core::iter::once(&row.len()))
+                                .take(profs.len())
+                                .enumerate()
+                            {
+                                let cell_raw = &row[start..dpos];
+                                profs[idx].observe(cell_raw, true);
+                                if collect_sample {
+                                    srow.push(clamp_cell_str(&unquote_csv_cell(cell_raw), 40));
+                                }
+                                start = dpos + 1;
+                            }
+                            if collect_sample {
+                                out.sample_rows.push(srow);
+                            }
+                        };
+
+                        if carry.is_empty() {
+                            let (consumed, in_q) = scan_csv_records_reuse(
+                                slice,
+                                delim,
+                                false,
+                                &mut delims,
+                                &mut on_row,
+                            );
+                            last_unclosed = in_q;
+                            if consumed < slice.len() {
+                                if slice.len() - consumed > 128 * 1024 {
+                                    out.overflow_2m = true;
+                                    break;
+                                }
+                                carry.extend_from_slice(&slice[consumed..]);
+                            }
+                        } else if !last_unclosed
+                            && memchr::memchr(b'"', &carry).is_none()
+                            && let Some(nl) = memchr::memchr(b'\n', slice)
+                            && memchr::memchr(b'"', &slice[..=nl]).is_none()
+                        {
+                            if carry.len() + nl + 1 > 128 * 1024 {
+                                out.overflow_2m = true;
+                                break;
+                            }
+                            carry.extend_from_slice(&slice[..=nl]);
+                            let _ = scan_csv_records_reuse(
+                                &carry,
+                                delim,
+                                false,
+                                &mut delims,
+                                &mut on_row,
+                            );
+                            carry.clear();
+                            let rest = &slice[nl + 1..];
+                            let (consumed, in_q) = scan_csv_records_reuse(
+                                rest,
+                                delim,
+                                false,
+                                &mut delims,
+                                &mut on_row,
+                            );
+                            last_unclosed = in_q;
+                            if consumed < rest.len() {
+                                if rest.len() - consumed > 128 * 1024 {
+                                    out.overflow_2m = true;
+                                    break;
+                                }
+                                carry.extend_from_slice(&rest[consumed..]);
+                            }
+                        } else {
+                            if carry.len() > 128 * 1024 {
+                                out.overflow_2m = true;
+                                break;
+                            }
+                            carry.extend_from_slice(slice);
+                            let (consumed, in_q) = scan_csv_records_reuse(
+                                &carry,
+                                delim,
+                                false,
+                                &mut delims,
+                                &mut on_row,
+                            );
+                            last_unclosed = in_q;
+                            if consumed > 0 {
+                                carry.drain(..consumed);
+                            }
+                            if carry.len() > 128 * 1024 {
+                                out.overflow_2m = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if !out.overflow_2m && (is_last || reached_eof_early) {
+                        if utf8_rem_len > 0 {
+                            if out.hz.first_invalid_utf8_off.is_none() {
+                                out.hz.first_invalid_utf8_off =
+                                    Some(pos.saturating_sub(utf8_rem_len as u64));
+                            }
+                            out.hz.invalid_utf8_count += 1;
+                        }
+                        if !carry.is_empty() {
+                            let tail_row = carry.strip_suffix(b"\r").unwrap_or(&carry);
+                            if !tail_row.is_empty() {
+                                delims.clear();
+                                let mut total_delims = 0usize;
+                                let mut in_q = false;
+                                for (i, &b) in tail_row.iter().enumerate() {
+                                    if b == b'"' {
+                                        in_q = !in_q;
+                                    } else if !in_q && b == delim {
+                                        total_delims += 1;
+                                        if delims.len() < MAX_CSV_COLS {
+                                            delims.push(i);
+                                        }
+                                    }
+                                }
+                                if in_q || last_unclosed {
+                                    out.unclosed_eof = true;
+                                }
+                                out.raw_records += 1;
+                                out.data_rows += 1;
+                                let ncols = total_delims + 1;
+                                if expected_ncols > 0
+                                    && ncols != expected_ncols
+                                    && out.ragged.len() < 3
+                                {
+                                    out.ragged.push((out.raw_records, ncols));
+                                }
+                                let collect_sample =
+                                    out.sample_rows.len() < 3 && ncols == expected_ncols;
+                                let mut srow = if collect_sample {
+                                    Vec::with_capacity(profs.len())
+                                } else {
+                                    Vec::new()
+                                };
+                                let mut start = 0usize;
+                                for (idx, &dpos) in delims
+                                    .iter()
+                                    .chain(core::iter::once(&tail_row.len()))
+                                    .take(profs.len())
+                                    .enumerate()
+                                {
+                                    let cell_raw = &tail_row[start..dpos];
+                                    profs[idx].observe(cell_raw, true);
+                                    if collect_sample {
+                                        srow.push(clamp_cell_str(&unquote_csv_cell(cell_raw), 40));
+                                    }
+                                    start = dpos + 1;
+                                }
+                                if collect_sample {
+                                    out.sample_rows.push(srow);
+                                }
+                            }
+                        }
+                    }
+
+                    out.profiles = profs;
+                    Ok(out)
+                },
+            ) {
+                Ok(h) => handles.push(h),
+                Err(_) => {
+                    scan_spawn_failed = true;
+                    break;
+                }
+            }
+        }
+
+        {
+            let mut st = start_gate.0.lock().unwrap();
+            if scan_spawn_failed {
+                st.1 = true;
+            } else {
+                st.0 = true;
+            }
+            start_gate.1.notify_all();
+        }
+
+        for h in handles {
+            match h.join().unwrap_or_else(|_| Err(io::Error::other("worker panic"))) {
+                Ok(wo) => worker_outs.push(wo),
+                Err(e) if scan_err.is_none() => scan_err = Some(e),
+                Err(_) => {}
+            }
+        }
+    });
+    if scan_spawn_failed {
+        return Ok(None);
+    }
+    if let Some(e) = scan_err {
+        return Err(e);
+    }
+    if worker_outs.iter().any(|w| w.overflow_2m) {
+        return Ok(None);
+    }
+
+    let mut merged_profiles = base_profiles;
+    let mut sample_rows: Vec<Vec<String>> = Vec::with_capacity(3);
+    let mut cum_raw_records = 1u64; // header row = 1
+    let mut total_data_rows = 0u64;
+    let mut ragged_emitted = 0usize;
+    let mut emitted_unclosed = false;
+
+    for wo in worker_outs {
+        hz_bytes.merge(&wo.hz);
+        for srow in wo.sample_rows {
+            if sample_rows.len() < 3 {
+                sample_rows.push(srow);
+            }
+        }
+        for (rel_rec, ncols) in wo.ragged {
+            if wo.unclosed_eof && rel_rec == wo.raw_records && !emitted_unclosed {
+                emitted_unclosed = true;
+                hazards.push(DataHazard::err(
+                    "UNCLOSED_QUOTE",
+                    "eof",
+                    "unclosed CSV double-quote at end of stream",
+                ));
+            }
+            if ragged_emitted < 3 {
+                ragged_emitted += 1;
+                let line_no = cum_raw_records + rel_rec;
+                hazards.push(DataHazard::err(
+                    "RAGGED_COLUMNS",
+                    format!("line:{line_no}"),
+                    format!("row has {ncols} columns vs {expected_ncols} header columns"),
+                ));
+            }
+        }
+        if wo.unclosed_eof && !emitted_unclosed {
+            emitted_unclosed = true;
+            hazards.push(DataHazard::err(
+                "UNCLOSED_QUOTE",
+                "eof",
+                "unclosed CSV double-quote at end of stream",
+            ));
+        }
+        cum_raw_records += wo.raw_records;
+        total_data_rows += wo.data_rows;
+        for (dst, src) in merged_profiles.iter_mut().zip(wo.profiles) {
+            dst.merge(src);
+        }
+    }
+
+    record_byte_hazards(&hz_bytes, &mut hazards);
+    finalize_csv_xray(
+        path.display().to_string(),
+        path.file_stem().and_then(|s| s.to_str()).unwrap_or("csv").to_string(),
+        format_name_for_delim(delim),
+        file_size,
+        Some(total_data_rows),
+        true,
+        total_data_rows,
+        "full_scan",
+        true,
+        merged_profiles,
+        sample_rows,
+        hazards,
+    )
+    .map(Some)
 }
 
 fn first_csv_record_end(buf: &[u8], mut in_q: bool) -> Option<usize> {
@@ -1160,7 +1880,8 @@ fn finalize_csv_xray(
         } else if dtype == "float64" {
             (p.min_num.map(|v| format!("{v:.4}")), p.max_num.map(|v| format!("{v:.4}")))
         } else {
-            (p.min_str.map(|s| clamp_cell_str(&s, 36)), p.max_str.map(|s| clamp_cell_str(&s, 36)))
+            let (smin, smax) = p.min_max_strings();
+            (smin.map(|s| clamp_cell_str(&s, 36)), smax.map(|s| clamp_cell_str(&s, 36)))
         };
 
         columns.push(ColumnXray {
