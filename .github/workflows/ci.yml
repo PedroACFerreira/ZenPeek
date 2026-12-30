@@ -71,13 +71,16 @@ jobs:
       - name: Install reference tools used by the differential tests
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends sqlite3 unzip
+          sudo apt-get install -y --no-install-recommends sqlite3 unzip musl-tools
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet pyarrow
           curl -fsSL -o "$RUNNER_TEMP/duckdb.zip" https://github.com/duckdb/duckdb/releases/download/v1.4.1/duckdb_cli-linux-amd64.zip
           unzip -q "$RUNNER_TEMP/duckdb.zip" -d "$RUNNER_TEMP/venv/bin"
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - name: Run tests
+        env:
+          TMPDIR: ${{ runner.temp }}
+          ZPEEK_REQUIRE_REF_TOOLS: "1"
         run: cargo test --locked --release
       - name: Build static musl binary and check it needs no shared libraries
         run: |
@@ -89,10 +92,13 @@ jobs:
           fi
           "$bin" --verify
       - name: Smoke-test install.sh
+        env:
+          TMPDIR: ${{ runner.temp }}
         run: |
           stage="$RUNNER_TEMP/stage"
           prefix="$RUNNER_TEMP/prefix/bin"
-          mkdir -p "$stage"
+          export ZPEEK_AGENT_HOME="$RUNNER_TEMP/home" ZPEEK_CACHE_DIR="$RUNNER_TEMP/cache" ZPEEK_NO_AUTO_UPDATE=1
+          mkdir -p "$stage" "$ZPEEK_AGENT_HOME"
           cp target/x86_64-unknown-linux-musl/release/zpeek scripts/install.sh "$stage/"
           "$stage/install.sh" --dry-run --prefix "$prefix"
           test ! -e "$prefix"

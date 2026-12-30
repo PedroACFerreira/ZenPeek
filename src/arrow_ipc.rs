@@ -2,6 +2,7 @@
 //! and Arrow IPC Stream (`.arrows`), plus read-only DuckDB (`.duckdb`) inspector.
 
 use std::{
+    collections::{HashMap, HashSet},
     fs, io,
     path::Path,
     process::{Command, Stdio},
@@ -10,7 +11,10 @@ use std::{
 use crate::{
     hazards::DataHazard,
     sketch::{ColumnXray, DatasetXray, TableXray},
-    sys::{clamp_cell_str, le_i32, le_i64, le_u16, le_u32, open_regular_ro, pread_full},
+    sys::{
+        clamp_cell_str, le_i32, le_i64, le_u16, le_u32, le_u64, open_regular_ro, pread_full,
+        strip_verbatim_prefix,
+    },
 };
 
 const MAX_ARROW_FOOTER: usize = 4 * 1024 * 1024;
@@ -29,127 +33,212 @@ struct ArrowFieldMeta {
     node_offset: usize,
 }
 
+type IpcBatchInfo = (u64, Vec<u64>, Option<&'static str>, Vec<(u64, u64)>);
+
+#[derive(Default)]
+struct ArrowScanAcc {
+    fields: Vec<ArrowFieldMeta>,
+    total_rows: u64,
+    batches: u64,
+    exact: bool,
+    null_sums: Vec<u64>,
+    null_known: Vec<bool>,
+    codec_label: Option<String>,
+    sample_rows: Vec<Vec<String>>,
+    hazards: Vec<DataHazard>,
+}
+
+impl ArrowScanAcc {
+    fn new() -> Self {
+        Self { exact: true, ..Default::default() }
+    }
+
+    fn load_schema(&mut self, buf: &[u8], sp: usize) {
+        let (parsed, capped) = parse_fb_schema(buf, sp);
+        self.fields = parsed;
+        if capped && !self.hazards.iter().any(|h| h.code == "WIDE_SCHEMA") {
+            self.hazards.push(DataHazard::warn(
+                "WIDE_SCHEMA",
+                "Schema",
+                format!("Arrow IPC schema exceeds {MAX_ARROW_FIELDS} fields — truncated to {MAX_ARROW_FIELDS} columns to bound RAM < 12 MiB"),
+            ));
+        }
+        self.null_sums = vec![0; self.fields.len()];
+        self.null_known = vec![true; self.fields.len()];
+    }
+
+    fn absorb_batch(
+        &mut self,
+        file: &fs::File,
+        file_size: u64,
+        info: IpcBatchInfo,
+        body_off: u64,
+        body_len: u64,
+    ) {
+        let (b_rows, b_nulls, comp, bufs) = info;
+        self.total_rows += b_rows;
+        self.batches += 1;
+        for (i, fm) in self.fields.iter().enumerate() {
+            if let (Some(&nc), Some(slot)) =
+                (b_nulls.get(fm.node_offset), self.null_sums.get_mut(i))
+            {
+                *slot += nc;
+            } else if let Some(k) = self.null_known.get_mut(i) {
+                *k = false;
+            }
+        }
+        if self.codec_label.is_none() {
+            self.codec_label = Some(comp.unwrap_or("UNCOMPRESSED").to_string());
+        }
+        if self.sample_rows.is_empty() && b_rows > 0 && comp.is_none() {
+            self.sample_rows = decode_uncompressed_arrow_samples(
+                file,
+                file_size,
+                body_off,
+                body_len,
+                &self.fields,
+                &bufs,
+                (b_rows.min(3)) as usize,
+            );
+        }
+    }
+
+    fn finish(
+        self,
+        path: &Path,
+        fmt: &str,
+        stem: &str,
+        created_by: &str,
+        scan_mode: &str,
+        file_bytes: u64,
+    ) -> DatasetXray {
+        let exact = self.exact;
+        let total_rows = self.total_rows;
+        let columns = self
+            .fields
+            .into_iter()
+            .enumerate()
+            .map(|(i, fm)| {
+                let nc = (self.null_known.get(i) == Some(&true) && exact)
+                    .then(|| self.null_sums.get(i).copied().unwrap_or(0));
+                ColumnXray {
+                    name: fm.name,
+                    data_type: fm.dtype,
+                    nullable: fm.nullable,
+                    codec: self.codec_label.clone(),
+                    null_count: nc,
+                    null_pct: nc
+                        .filter(|_| total_rows > 0)
+                        .map(|v| (v as f64 * 100.0) / (total_rows as f64)),
+                    ..Default::default()
+                }
+            })
+            .collect();
+
+        DatasetXray {
+            source_label: path.display().to_string(),
+            format: fmt.to_string(),
+            file_bytes,
+            shard_count: 1,
+            created_by: Some(created_by.to_string()),
+            cache_status: "miss".to_string(),
+            scan_mode: scan_mode.to_string(),
+            tables: vec![TableXray {
+                name: path.file_stem().and_then(|s| s.to_str()).unwrap_or(stem).to_string(),
+                kind: "dataset".to_string(),
+                row_count: Some(total_rows),
+                row_count_exact: exact,
+                row_groups_or_pages: Some(self.batches),
+                columns,
+                sample_rows: self.sample_rows,
+                ..Default::default()
+            }],
+            hazards: self.hazards,
+            ..Default::default()
+        }
+    }
+}
+
 pub fn xray_arrow_ipc_file(path: &Path) -> io::Result<DatasetXray> {
     let (file, stamp) = open_regular_ro(path)?;
-    let mut hazards = Vec::new();
+    let err = |code, loc: &str, msg: String| {
+        let hz = vec![DataHazard::err(code, loc, msg)];
+        Ok(DatasetXray::empty(path, "arrow_ipc", stamp.size, "footer_zero_scan", hz))
+    };
     if stamp.size < 18 {
-        hazards.push(DataHazard::err(
+        return err(
             "TRUNCATED_TRAILER",
             "file",
             format!("Arrow IPC file is only {} bytes", stamp.size),
-        ));
-        return Ok(empty_arrow_xray(path, "arrow_ipc", stamp.size, hazards));
+        );
     }
-
-    let mut head = [0u8; 8];
+    let (mut head, mut tail) = ([0u8; 8], [0u8; 10]);
     let _ = pread_full(&file, &mut head, 0)?;
     if &head[0..6] != b"ARROW1" {
-        hazards.push(DataHazard::err(
-            "CORRUPT_HEADER",
-            "offset:0",
-            "missing leading `ARROW1` magic",
-        ));
-        return Ok(empty_arrow_xray(path, "arrow_ipc", stamp.size, hazards));
+        return err("CORRUPT_HEADER", "offset:0", "missing leading `ARROW1` magic".into());
     }
-
-    let mut tail = [0u8; 10];
     let _ = pread_full(&file, &mut tail, stamp.size - 10)?;
     if &tail[4..10] != b"ARROW1" {
-        hazards.push(DataHazard::err(
+        return err(
             "TRUNCATED_TRAILER",
-            format!("offset:{}", stamp.size - 6),
-            "missing trailing `ARROW1` magic — incomplete or truncated Feather/Arrow write",
-        ));
-        return Ok(empty_arrow_xray(path, "arrow_ipc", stamp.size, hazards));
+            &format!("offset:{}", stamp.size - 6),
+            "missing trailing `ARROW1` magic — incomplete or truncated Feather/Arrow write".into(),
+        );
     }
-
     let footer_len = le_i32(&tail, 0);
     if footer_len <= 0
         || (footer_len as usize) > MAX_ARROW_FOOTER
         || (footer_len as u64) + 18 > stamp.size
     {
-        hazards.push(DataHazard::err(
+        return err(
             "CORRUPT_FOOTER",
             "footer_len",
             format!("invalid Arrow IPC footer length ({footer_len})"),
-        ));
-        return Ok(empty_arrow_xray(path, "arrow_ipc", stamp.size, hazards));
+        );
     }
 
     let flen = footer_len as usize;
-    let mut fields = Vec::new();
-    let mut blocks: Vec<(i64, i32, i64)> = Vec::new();
-    let mut all_batches_exact = true;
-    {
+    let mut acc = ArrowScanAcc::new();
+    let blocks: Vec<(i64, i32, i64)> = {
         let mut fbuf = vec![0u8; flen];
-        let f_off = stamp.size - 10 - flen as u64;
-        if pread_full(&file, &mut fbuf, f_off)? < flen {
-            hazards.push(DataHazard::err(
-                "TRUNCATED_TRAILER",
-                "footer",
-                "short read on Arrow IPC footer",
-            ));
-            return Ok(empty_arrow_xray(path, "arrow_ipc", stamp.size, hazards));
+        if pread_full(&file, &mut fbuf, stamp.size - 10 - flen as u64)? < flen {
+            return err("TRUNCATED_TRAILER", "footer", "short read on Arrow IPC footer".into());
         }
-
         let Some(root_pos) = fb_root_table(&fbuf) else {
-            hazards.push(DataHazard::err(
-                "CORRUPT_FOOTER",
-                "Footer",
-                "invalid FlatBuffer root offset",
-            ));
-            return Ok(empty_arrow_xray(path, "arrow_ipc", stamp.size, hazards));
+            return err("CORRUPT_FOOTER", "Footer", "invalid FlatBuffer root offset".into());
         };
-
         if let Some(sp) = fb_table_field_table(&fbuf, root_pos, 1) {
-            let (parsed_fields, schema_capped) = parse_fb_schema(&fbuf, sp);
-            fields = parsed_fields;
-            if schema_capped {
-                hazards.push(DataHazard::warn(
-                    "WIDE_SCHEMA",
-                    "Schema",
-                    format!(
-                        "Arrow IPC schema exceeds {MAX_ARROW_FIELDS} fields — truncated to {MAX_ARROW_FIELDS} columns to bound RAM < 12 MiB"
-                    ),
-                ));
-            }
+            acc.load_schema(&fbuf, sp);
         }
-
-        // `recordBatches: [Block]` at slot 3 (each `Block` is a 24-byte inline struct).
-        // Parse `(offset, meta_len, body_len)` directly without allocating `Vec<&[u8]>` and drop `fbuf`!
-        const MAX_ARROW_BLOCKS: usize = 131_072;
-        if let Some((parsed_blocks, raw_total)) =
-            fb_read_block_tuples(&fbuf, root_pos, 3, MAX_ARROW_BLOCKS)
-        {
-            if raw_total > MAX_ARROW_BLOCKS {
-                all_batches_exact = false;
-                hazards.push(DataHazard::warn(
-                    "TRUNCATED_TRAILER",
-                    "Footer.recordBatches",
-                    format!(
-                        "Arrow IPC footer has {raw_total} RecordBatches — capped at {MAX_ARROW_BLOCKS} blocks to bound RAM < 12 MiB"
-                    ),
-                ));
+        const MAX_BLOCKS: usize = 131_072;
+        match fb_map_structs(&fbuf, root_pos, 3, 24, MAX_BLOCKS, |blk| {
+            (le_i64(blk, 0), le_i32(blk, 8), le_i64(blk, 16))
+        }) {
+            Some((parsed, raw_total)) => {
+                if raw_total > MAX_BLOCKS {
+                    acc.exact = false;
+                    acc.hazards.push(DataHazard::warn(
+                        "TRUNCATED_TRAILER",
+                        "Footer.recordBatches",
+                        format!("Arrow IPC footer has {raw_total} RecordBatches — capped at {MAX_BLOCKS} blocks to bound RAM < 12 MiB"),
+                    ));
+                }
+                parsed
             }
-            blocks = parsed_blocks;
+            None => Vec::new(),
         }
-    }
+    };
 
-    let mut total_rows = 0u64;
-    let mut null_sums = vec![0u64; fields.len()];
-    let mut null_known = vec![true; fields.len()];
-    let mut codec_label: Option<String> = None;
-    let mut sample_rows: Vec<Vec<String>> = Vec::new();
-
+    let n_blocks = blocks.len() as u64;
     for (b_idx, &(b_off, meta_len, body_len)) in blocks.iter().enumerate() {
         if b_off < 0
             || meta_len <= 0
             || (meta_len as usize) > MAX_ARROW_FOOTER
             || (b_off as u64).checked_add(meta_len as u64).is_none_or(|end| end > stamp.size)
         {
-            all_batches_exact = false;
-            if hazards.len() < 16 {
-                hazards.push(DataHazard::warn(
+            acc.exact = false;
+            if acc.hazards.len() < 16 {
+                acc.hazards.push(DataHazard::warn(
                     "TRUNCATED_TRAILER",
                     format!("batch:{b_idx}"),
                     "Arrow IPC RecordBatch metadata block out of bounds or exceeds 4 MiB",
@@ -159,114 +248,46 @@ pub fn xray_arrow_ipc_file(path: &Path) -> io::Result<DatasetXray> {
         }
         let mlen = meta_len as usize;
         let mut mbuf = vec![0u8; mlen];
-        if pread_full(&file, &mut mbuf, b_off as u64).ok() != Some(mlen) {
-            all_batches_exact = false;
-            continue;
-        }
-        if let Some((batch_rows, batch_nulls, comp_codec, bufs)) = parse_ipc_message_batch(&mbuf) {
-            total_rows += batch_rows;
-            for (i, fm) in fields.iter().enumerate() {
-                if let Some(&nc) = batch_nulls.get(fm.node_offset) {
-                    null_sums[i] += nc;
-                } else {
-                    null_known[i] = false;
-                }
-            }
-            if codec_label.is_none() {
-                codec_label = Some(comp_codec.unwrap_or("UNCOMPRESSED").to_string());
-            }
-            if b_idx == 0 && sample_rows.is_empty() && batch_rows > 0 && comp_codec.is_none() {
-                let body_off = (b_off as u64) + (meta_len as u64);
-                sample_rows = decode_uncompressed_arrow_samples(
-                    &file,
-                    stamp.size,
-                    body_off,
-                    body_len.max(0) as u64,
-                    &fields,
-                    &bufs,
-                    (batch_rows.min(3)) as usize,
-                );
-            }
+        if pread_full(&file, &mut mbuf, b_off as u64).ok() == Some(mlen)
+            && let Some(info) = parse_ipc_message_batch(&mbuf)
+        {
+            acc.absorb_batch(
+                &file,
+                stamp.size,
+                info,
+                (b_off as u64) + (meta_len as u64),
+                body_len.max(0) as u64,
+            );
         } else {
-            all_batches_exact = false;
+            acc.exact = false;
         }
     }
-
-    let columns = fields
-        .into_iter()
-        .enumerate()
-        .map(|(i, fm)| {
-            let known = null_known.get(i).copied().unwrap_or(false) && all_batches_exact;
-            let nc = known.then(|| null_sums.get(i).copied().unwrap_or(0));
-            ColumnXray {
-                name: fm.name,
-                data_type: fm.dtype,
-                physical_type: None,
-                nullable: fm.nullable,
-                is_primary_key: false,
-                codec: codec_label.clone(),
-                null_count: nc,
-                null_pct: nc
-                    .filter(|_| total_rows > 0)
-                    .map(|v| (v as f64 * 100.0) / (total_rows as f64)),
-                approx_distinct: None,
-                min_val: None,
-                max_val: None,
-                compressed_bytes: None,
-                uncompressed_bytes: None,
-            }
-        })
-        .collect();
-
-    Ok(DatasetXray {
-        source_label: path.display().to_string(),
-        format: "arrow_ipc".to_string(),
-        file_bytes: stamp.size,
-        uncompressed_bytes: None,
-        shard_count: 1,
-        created_by: Some("Apache Arrow IPC v2 / Feather".to_string()),
-        partition_keys: Vec::new(),
-        cache_status: "miss".to_string(),
-        scan_mode: "footer_zero_scan".to_string(),
-        tables: vec![TableXray {
-            name: path.file_stem().and_then(|s| s.to_str()).unwrap_or("arrow").to_string(),
-            kind: "dataset".to_string(),
-            row_count: Some(total_rows),
-            row_count_exact: all_batches_exact,
-            row_groups_or_pages: Some(blocks.len() as u64),
-            columns,
-            indexes_or_fks: Vec::new(),
-            sample_rows,
-        }],
-        hazards,
-    })
+    acc.batches = n_blocks;
+    Ok(acc.finish(
+        path,
+        "arrow_ipc",
+        "arrow",
+        "Apache Arrow IPC v2 / Feather",
+        "footer_zero_scan",
+        stamp.size,
+    ))
 }
 
 pub fn xray_arrow_ipc_stream(path: &Path) -> io::Result<DatasetXray> {
     let (file, stamp) = open_regular_ro(path)?;
-    let mut hazards = Vec::new();
-    let mut pos = 0u64;
-    let mut fields: Vec<ArrowFieldMeta> = Vec::new();
-    let mut total_rows = 0u64;
-    let mut batches = 0u64;
-    let mut null_sums: Vec<u64> = Vec::new();
-    let mut null_known: Vec<bool> = Vec::new();
-    let mut stream_exact = true;
-    let mut hit_eos = false;
-    let mut codec_label: Option<String> = None;
-    let mut sample_rows: Vec<Vec<String>> = Vec::new();
+    let mut acc = ArrowScanAcc::new();
+    let (mut pos, mut hit_eos) = (0u64, false);
     let mut hdr8 = [0u8; 8];
 
-    while pos + 8 <= stamp.size && batches < 65_536 {
+    while pos + 8 <= stamp.size && acc.batches < 65_536 {
         if pread_full(&file, &mut hdr8, pos)? < 8 {
-            stream_exact = false;
+            acc.exact = false;
             break;
         }
         let first = le_u32(&hdr8, 0);
         let (meta_len, msg_off) = if first == 0xffff_ffff {
             let ml = le_i32(&hdr8, 4);
             if ml == 0 {
-                // Clean EOS `[0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]`
                 hit_eos = true;
                 pos += 8;
                 break;
@@ -279,8 +300,8 @@ pub fn xray_arrow_ipc_stream(path: &Path) -> io::Result<DatasetXray> {
             || (meta_len as usize) > MAX_ARROW_FOOTER
             || msg_off.saturating_add(meta_len as u64) > stamp.size
         {
-            stream_exact = false;
-            hazards.push(DataHazard::warn(
+            acc.exact = false;
+            acc.hazards.push(DataHazard::warn(
                 "TRUNCATED_TRAILER",
                 format!("offset:{pos}"),
                 "truncated or malformed Arrow IPC stream message",
@@ -289,164 +310,83 @@ pub fn xray_arrow_ipc_stream(path: &Path) -> io::Result<DatasetXray> {
         }
         let mut mbuf = vec![0u8; meta_len as usize];
         if pread_full(&file, &mut mbuf, msg_off)? < meta_len as usize {
-            stream_exact = false;
+            acc.exact = false;
             break;
         }
-        if let Some(mroot) = fb_root_table(&mbuf) {
-            let htype = fb_table_u8(&mbuf, mroot, 1).unwrap_or(0);
-            let body_len = fb_table_i64(&mbuf, mroot, 3).unwrap_or(0).max(0) as u64;
-            let Some(next_pos) = msg_off
-                .checked_add(meta_len as u64)
-                .and_then(|v| v.checked_add(body_len))
-                .filter(|&end| end <= stamp.size)
-            else {
-                stream_exact = false;
-                hazards.push(DataHazard::warn(
-                    "TRUNCATED_TRAILER",
-                    format!("offset:{msg_off}"),
-                    "truncated Arrow IPC stream message body",
-                ));
-                break;
-            };
-            if htype == 1
-                && let Some(sp) = fb_table_field_table(&mbuf, mroot, 2)
-            {
-                let (parsed_fields, schema_capped) = parse_fb_schema(&mbuf, sp);
-                fields = parsed_fields;
-                if schema_capped && !hazards.iter().any(|h| h.code == "WIDE_SCHEMA") {
-                    hazards.push(DataHazard::warn(
-                        "WIDE_SCHEMA",
-                        "Schema",
-                        format!(
-                            "Arrow IPC stream schema exceeds {MAX_ARROW_FIELDS} fields — truncated to {MAX_ARROW_FIELDS} columns"
-                        ),
-                    ));
-                }
-                null_sums.resize(fields.len(), 0);
-                null_known.resize(fields.len(), true);
-            } else if htype == 3
-                && let Some((b_rows, b_nulls, comp, bufs)) =
-                    parse_ipc_message_batch_inner(&mbuf, mroot)
-            {
-                total_rows += b_rows;
-                batches += 1;
-                for (i, fm) in fields.iter().enumerate() {
-                    if let Some(&nc) = b_nulls.get(fm.node_offset) {
-                        null_sums[i] += nc;
-                    } else if let Some(k) = null_known.get_mut(i) {
-                        *k = false;
-                    }
-                }
-                if codec_label.is_none() {
-                    codec_label = Some(comp.unwrap_or("UNCOMPRESSED").to_string());
-                }
-                if sample_rows.is_empty() && b_rows > 0 && comp.is_none() {
-                    let body_off = msg_off + (meta_len as u64);
-                    sample_rows = decode_uncompressed_arrow_samples(
-                        &file,
-                        stamp.size,
-                        body_off,
-                        body_len,
-                        &fields,
-                        &bufs,
-                        (b_rows.min(3)) as usize,
-                    );
-                }
-            }
-            pos = next_pos;
-        } else {
-            stream_exact = false;
+        let Some(mroot) = fb_root_table(&mbuf) else {
+            acc.exact = false;
             break;
+        };
+        let htype = fb_table_u8(&mbuf, mroot, 1).unwrap_or(0);
+        let body_len = fb_table_i64(&mbuf, mroot, 3).unwrap_or(0).max(0) as u64;
+        let Some(next_pos) = msg_off
+            .checked_add(meta_len as u64)
+            .and_then(|v| v.checked_add(body_len))
+            .filter(|&e| e <= stamp.size)
+        else {
+            acc.exact = false;
+            acc.hazards.push(DataHazard::warn(
+                "TRUNCATED_TRAILER",
+                format!("offset:{msg_off}"),
+                "truncated Arrow IPC stream message body",
+            ));
+            break;
+        };
+        if htype == 1
+            && let Some(sp) = fb_table_field_table(&mbuf, mroot, 2)
+        {
+            acc.load_schema(&mbuf, sp);
+        } else if htype == 3
+            && let Some(info) = parse_ipc_message_batch_inner(&mbuf, mroot)
+        {
+            acc.absorb_batch(&file, stamp.size, info, msg_off + (meta_len as u64), body_len);
         }
+        pos = next_pos;
     }
-    if batches >= 65_536 && !hit_eos && pos < stamp.size {
-        stream_exact = false;
-        hazards.push(DataHazard::warn(
+    if acc.batches >= 65_536 && !hit_eos && pos < stamp.size {
+        acc.exact = false;
+        acc.hazards.push(DataHazard::warn(
             "TRUNCATED_TRAILER",
             "stream",
             "Arrow IPC stream exceeds 65,536 batches — row count reflects inspected prefix",
         ));
     }
-
-    let columns = fields
-        .into_iter()
-        .enumerate()
-        .map(|(i, fm)| {
-            let known = null_known.get(i).copied().unwrap_or(false) && stream_exact;
-            let nc = known.then(|| null_sums.get(i).copied().unwrap_or(0));
-            ColumnXray {
-                name: fm.name,
-                data_type: fm.dtype,
-                physical_type: None,
-                nullable: fm.nullable,
-                is_primary_key: false,
-                codec: codec_label.clone(),
-                null_count: nc,
-                null_pct: nc
-                    .filter(|_| total_rows > 0)
-                    .map(|v| (v as f64 * 100.0) / (total_rows as f64)),
-                approx_distinct: None,
-                min_val: None,
-                max_val: None,
-                compressed_bytes: None,
-                uncompressed_bytes: None,
-            }
-        })
-        .collect();
-
-    Ok(DatasetXray {
-        source_label: path.display().to_string(),
-        format: "arrow_stream".to_string(),
-        file_bytes: stamp.size,
-        uncompressed_bytes: None,
-        shard_count: 1,
-        created_by: Some("Apache Arrow IPC Stream".to_string()),
-        partition_keys: Vec::new(),
-        cache_status: "miss".to_string(),
-        scan_mode: "stream_headers".to_string(),
-        tables: vec![TableXray {
-            name: path.file_stem().and_then(|s| s.to_str()).unwrap_or("arrows").to_string(),
-            kind: "dataset".to_string(),
-            row_count: Some(total_rows),
-            row_count_exact: stream_exact,
-            row_groups_or_pages: Some(batches),
-            columns,
-            indexes_or_fks: Vec::new(),
-            sample_rows,
-        }],
-        hazards,
-    })
+    Ok(acc.finish(
+        path,
+        "arrow_stream",
+        "arrows",
+        "Apache Arrow IPC Stream",
+        "stream_headers",
+        stamp.size,
+    ))
 }
 
-/// Inspects a `.duckdb` database file (`DUCK` magic at offset `8..12`), using read-only `duckdb -json`
-/// bridge if `duckdb` CLI is installed on `PATH`, or reporting header metadata cleanly otherwise.
+/// Inspects a `.duckdb` database file (`DUCK` magic at offset `8..12`), resolving `duckdb`
+/// strictly via `PATH` (preventing Windows CWD planting) and stripping `\\?\` verbatim prefixes.
 pub fn xray_duckdb_file(path: &Path) -> io::Result<DatasetXray> {
     let (file, stamp) = open_regular_ro(path)?;
-    let mut hazards = Vec::new();
     let mut hdr = [0u8; 64];
     let got = pread_full(&file, &mut hdr, 0)?;
     if got < 20 || &hdr[8..12] != b"DUCK" {
-        hazards.push(DataHazard::err(
+        let hz = vec![DataHazard::err(
             "CORRUPT_HEADER",
             "offset:8",
             "missing `DUCK` magic signature in `.duckdb` header",
-        ));
-        return Ok(empty_arrow_xray(path, "duckdb", stamp.size, hazards));
+        )];
+        return Ok(DatasetXray::empty(path, "duckdb", stamp.size, "header_readonly", hz));
     }
-    let storage_ver = crate::sys::le_u64(&hdr, 12);
-
-    // Optional read-only bridge to `duckdb` CLI (`-readonly -json`) using canonical absolute path
-    // so `-`-prefixed filenames cannot be parsed as `duckdb` CLI flags!
+    let storage_ver = le_u64(&hdr, 12);
     let mut tables = Vec::new();
-    let abs_path = fs::canonicalize(path).unwrap_or_else(|_| {
+    let abs_path = strip_verbatim_prefix(&fs::canonicalize(path).unwrap_or_else(|_| {
         std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
-    });
+    }));
+    const SQL: &str = "SELECT c.table_name, c.column_name, c.data_type, c.is_nullable, COALESCE(t.estimated_size, 0)::VARCHAR AS est_rows FROM information_schema.columns c LEFT JOIN duckdb_tables() t ON c.table_name = t.table_name WHERE c.table_schema NOT IN ('information_schema','pg_catalog') ORDER BY c.table_name, c.ordinal_position LIMIT 500;";
     if abs_path.is_absolute()
-        && let Ok(mut child) = Command::new("duckdb")
-            .arg("-readonly")
-            .arg("-json")
+        && let Some(duckdb_bin) = crate::tools::find_companion_bin("duckdb")
+        && let Ok(mut child) = Command::new(duckdb_bin)
+            .args(["-readonly", "-json"])
             .arg(&abs_path)
-            .arg("SELECT c.table_name, c.column_name, c.data_type, c.is_nullable, COALESCE(t.estimated_size, 0)::VARCHAR AS est_rows FROM information_schema.columns c LEFT JOIN duckdb_tables() t ON c.table_name = t.table_name WHERE c.table_schema NOT IN ('information_schema','pg_catalog') ORDER BY c.table_name, c.ordinal_position LIMIT 500;")
+            .arg(SQL)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -458,8 +398,7 @@ pub fn xray_duckdb_file(path: &Path) -> io::Result<DatasetXray> {
             let _ = so.take(2 * 1024 * 1024).read_to_end(&mut raw_out);
         }
         if child.wait().is_ok_and(|s| s.success()) {
-            let text = String::from_utf8_lossy(&raw_out);
-            tables = parse_duckdb_info_columns(&text);
+            tables = parse_duckdb_info_columns(&String::from_utf8_lossy(&raw_out));
         }
     }
 
@@ -467,256 +406,136 @@ pub fn xray_duckdb_file(path: &Path) -> io::Result<DatasetXray> {
         source_label: path.display().to_string(),
         format: "duckdb".to_string(),
         file_bytes: stamp.size,
-        uncompressed_bytes: None,
         shard_count: 1,
         created_by: Some(format!("DuckDB (storage_version={storage_ver})")),
-        partition_keys: Vec::new(),
         cache_status: "miss".to_string(),
         scan_mode: "header_readonly".to_string(),
         tables,
-        hazards,
+        ..Default::default()
     })
 }
 
 fn parse_duckdb_info_columns(json_arr: &str) -> Vec<TableXray> {
+    let extract = |s: &str, key: &str| -> Option<String> {
+        let rest = s[s.find(key)? + key.len()..].trim_start().strip_prefix('"')?;
+        Some(rest[..rest.find('"')?].to_string())
+    };
     let mut map: Vec<(String, Option<u64>, Vec<ColumnXray>)> = Vec::new();
     for obj in json_arr.split('{').skip(1) {
-        let Some(tname) = extract_json_str_prop(obj, "\"table_name\":") else { continue };
-        let Some(cname) = extract_json_str_prop(obj, "\"column_name\":") else { continue };
-        let dtype = extract_json_str_prop(obj, "\"data_type\":").unwrap_or_else(|| "ANY".into());
-        let nullable = extract_json_str_prop(obj, "\"is_nullable\":")
-            .is_none_or(|s| !s.eq_ignore_ascii_case("NO"));
-        let est_rows =
-            extract_json_str_prop(obj, "\"est_rows\":").and_then(|s| s.parse::<u64>().ok());
-        let entry = match map.iter_mut().find(|(n, _, _)| *n == tname) {
+        let (Some(tname), Some(cname)) =
+            (extract(obj, "\"table_name\":"), extract(obj, "\"column_name\":"))
+        else {
+            continue;
+        };
+        let dtype = extract(obj, "\"data_type\":").unwrap_or_else(|| "ANY".into());
+        let nullable =
+            extract(obj, "\"is_nullable\":").is_none_or(|s| !s.eq_ignore_ascii_case("NO"));
+        let est_rows = extract(obj, "\"est_rows\":").and_then(|s| s.parse().ok());
+        let cols = match map.iter_mut().find(|(n, _, _)| *n == tname) {
             Some(e) => &mut e.2,
             None => {
                 map.push((tname, est_rows, Vec::new()));
                 &mut map.last_mut().unwrap().2
             }
         };
-        entry.push(ColumnXray {
-            name: cname,
-            data_type: dtype,
-            physical_type: None,
-            nullable,
-            is_primary_key: false,
-            codec: None,
-            null_count: None,
-            null_pct: None,
-            approx_distinct: None,
-            min_val: None,
-            max_val: None,
-            compressed_bytes: None,
-            uncompressed_bytes: None,
-        });
+        cols.push(ColumnXray { name: cname, data_type: dtype, nullable, ..Default::default() });
     }
     map.into_iter()
         .map(|(name, row_count, columns)| TableXray {
             name,
-            kind: "table".to_string(),
+            kind: "table".into(),
             row_count,
-            row_count_exact: false,
-            row_groups_or_pages: None,
             columns,
-            indexes_or_fks: Vec::new(),
-            sample_rows: Vec::new(),
+            ..Default::default()
         })
         .collect()
 }
 
-fn extract_json_str_prop(s: &str, key: &str) -> Option<String> {
-    let idx = s.find(key)? + key.len();
-    let rest = s[idx..].trim_start();
-    if !rest.starts_with('"') {
-        return None;
-    }
-    let end = rest[1..].find('"')?;
-    Some(rest[1..1 + end].to_string())
-}
-
-fn empty_arrow_xray(path: &Path, fmt: &str, size: u64, hazards: Vec<DataHazard>) -> DatasetXray {
-    DatasetXray {
-        source_label: path.display().to_string(),
-        format: fmt.to_string(),
-        file_bytes: size,
-        uncompressed_bytes: None,
-        shard_count: 1,
-        created_by: None,
-        partition_keys: Vec::new(),
-        cache_status: "none".to_string(),
-        scan_mode: "footer_zero_scan".to_string(),
-        tables: Vec::new(),
-        hazards,
-    }
-}
-
-// ============================================================================
-// Bounds-checked FlatBuffers Navigation Helpers
-// ============================================================================
-
 fn fb_root_table(buf: &[u8]) -> Option<usize> {
-    if buf.len() < 8 {
-        return None;
-    }
-    let off = le_u32(buf, 0) as usize;
-    (off + 4 <= buf.len()).then_some(off)
+    (buf.len() >= 8).then(|| le_u32(buf, 0) as usize).filter(|&o| o + 4 <= buf.len())
 }
 
 fn fb_slot_offset(buf: &[u8], table_pos: usize, slot: usize) -> Option<usize> {
     if table_pos + 4 > buf.len() {
         return None;
     }
-    let vt_rel = le_i32(buf, table_pos);
-    let vt_pos = (table_pos as isize).checked_sub(vt_rel as isize)?;
-    if vt_pos < 0 {
-        return None;
-    }
-    let vt_pos = vt_pos as usize;
-    if vt_pos + 4 > buf.len() {
-        return None;
-    }
-    let vt_len = le_u16(buf, vt_pos) as usize;
+    let vt_pos =
+        usize::try_from((table_pos as isize).checked_sub(le_i32(buf, table_pos) as isize)?).ok()?;
     let entry = 4 + slot * 2;
-    if entry + 2 > vt_len || vt_pos + entry + 2 > buf.len() {
+    if vt_pos + 4 > buf.len()
+        || entry + 2 > (le_u16(buf, vt_pos) as usize)
+        || vt_pos + entry + 2 > buf.len()
+    {
         return None;
     }
     let field_rel = le_u16(buf, vt_pos + entry) as usize;
-    if field_rel == 0 {
-        return None;
-    }
-    let abs = table_pos.checked_add(field_rel)?;
-    (abs <= buf.len()).then_some(abs)
+    (field_rel != 0).then(|| table_pos.checked_add(field_rel))?.filter(|&abs| abs <= buf.len())
 }
 
 fn fb_deref(buf: &[u8], pos: usize) -> Option<usize> {
-    if pos + 4 > buf.len() {
-        return None;
-    }
-    let rel = le_u32(buf, pos) as usize;
-    let target = pos.checked_add(rel)?;
-    (target <= buf.len()).then_some(target)
+    (pos + 4 <= buf.len())
+        .then(|| pos.checked_add(le_u32(buf, pos) as usize))?
+        .filter(|&t| t <= buf.len())
 }
 
 fn fb_table_field_table(buf: &[u8], table_pos: usize, slot: usize) -> Option<usize> {
-    let fpos = fb_slot_offset(buf, table_pos, slot)?;
-    fb_deref(buf, fpos)
+    fb_deref(buf, fb_slot_offset(buf, table_pos, slot)?)
 }
 
-fn fb_table_u8(buf: &[u8], table_pos: usize, slot: usize) -> Option<u8> {
-    let fpos = fb_slot_offset(buf, table_pos, slot)?;
-    buf.get(fpos).copied()
+fn fb_slot_bytes(buf: &[u8], table_pos: usize, slot: usize, n: usize) -> Option<&[u8]> {
+    let p = fb_slot_offset(buf, table_pos, slot)?;
+    buf.get(p..p.checked_add(n)?)
 }
-
-fn fb_table_i16(buf: &[u8], table_pos: usize, slot: usize) -> Option<i16> {
-    let fpos = fb_slot_offset(buf, table_pos, slot)?;
-    (fpos + 2 <= buf.len()).then(|| i16::from_le_bytes([buf[fpos], buf[fpos + 1]]))
+fn fb_table_u8(buf: &[u8], t: usize, s: usize) -> Option<u8> {
+    fb_slot_bytes(buf, t, s, 1).map(|b| b[0])
 }
-
-fn fb_table_i32(buf: &[u8], table_pos: usize, slot: usize) -> Option<i32> {
-    let fpos = fb_slot_offset(buf, table_pos, slot)?;
-    (fpos + 4 <= buf.len()).then(|| le_i32(buf, fpos))
+fn fb_table_i16(buf: &[u8], t: usize, s: usize) -> Option<i16> {
+    fb_slot_bytes(buf, t, s, 2).map(|b| i16::from_le_bytes([b[0], b[1]]))
 }
-
-fn fb_table_i64(buf: &[u8], table_pos: usize, slot: usize) -> Option<i64> {
-    let fpos = fb_slot_offset(buf, table_pos, slot)?;
-    (fpos + 8 <= buf.len()).then(|| le_i64(buf, fpos))
+fn fb_table_i32(buf: &[u8], t: usize, s: usize) -> Option<i32> {
+    fb_slot_bytes(buf, t, s, 4).map(|b| le_i32(b, 0))
+}
+fn fb_table_i64(buf: &[u8], t: usize, s: usize) -> Option<i64> {
+    fb_slot_bytes(buf, t, s, 8).map(|b| le_i64(b, 0))
 }
 
 fn fb_table_str(buf: &[u8], table_pos: usize, slot: usize) -> Option<&str> {
     let spos = fb_table_field_table(buf, table_pos, slot)?;
-    if spos + 4 > buf.len() {
-        return None;
-    }
-    let len = le_u32(buf, spos) as usize;
-    let end = spos.checked_add(4)?.checked_add(len)?;
-    if end > buf.len() {
-        return None;
-    }
-    let capped = len.min(512);
-    core::str::from_utf8(&buf[spos + 4..spos + 4 + capped]).ok()
+    let len = (spos + 4 <= buf.len()).then(|| le_u32(buf, spos) as usize)?;
+    (spos.checked_add(4)?.checked_add(len)? <= buf.len())
+        .then(|| core::str::from_utf8(&buf[spos + 4..spos + 4 + len.min(512)]).ok())?
 }
 
-fn fb_table_struct_vec(
-    buf: &[u8],
-    table_pos: usize,
-    slot: usize,
-    elem_bytes: usize,
-) -> Option<Vec<&[u8]>> {
-    fb_table_struct_vec_counted(buf, table_pos, slot, elem_bytes, 32_768).map(|(v, _)| v)
-}
-
-fn fb_table_struct_vec_counted(
+fn fb_map_structs<T>(
     buf: &[u8],
     table_pos: usize,
     slot: usize,
     elem_bytes: usize,
     cap: usize,
-) -> Option<(Vec<&[u8]>, usize)> {
+    mut f: impl FnMut(&[u8]) -> T,
+) -> Option<(Vec<T>, usize)> {
     let vpos = fb_table_field_table(buf, table_pos, slot)?;
-    if vpos + 4 > buf.len() {
-        return None;
-    }
-    let raw_cnt = le_u32(buf, vpos) as usize;
+    let raw_cnt = (vpos + 4 <= buf.len()).then(|| le_u32(buf, vpos) as usize)?;
     let cnt = raw_cnt.min(cap);
     let data_start = vpos + 4;
-    let total = cnt.checked_mul(elem_bytes)?;
-    if data_start.checked_add(total)? > buf.len() {
+    if data_start.checked_add(cnt.checked_mul(elem_bytes)?)? > buf.len() {
         return None;
     }
-    let mut out = Vec::with_capacity(cnt.min(512));
-    for i in 0..cnt {
-        let s = data_start + i * elem_bytes;
-        out.push(&buf[s..s + elem_bytes]);
-    }
+    let out = (0..cnt)
+        .map(|i| f(&buf[data_start + i * elem_bytes..data_start + (i + 1) * elem_bytes]))
+        .collect();
     Some((out, raw_cnt))
 }
 
 fn fb_table_offset_vec(buf: &[u8], table_pos: usize, slot: usize) -> Option<(Vec<usize>, usize)> {
     let vpos = fb_table_field_table(buf, table_pos, slot)?;
-    if vpos + 4 > buf.len() {
-        return None;
-    }
-    let raw_cnt = le_u32(buf, vpos) as usize;
+    let raw_cnt = (vpos + 4 <= buf.len()).then(|| le_u32(buf, vpos) as usize)?;
     let cnt = raw_cnt.min(MAX_ARROW_FIELDS);
     let data_start = vpos + 4;
     if data_start.checked_add(cnt.checked_mul(4)?)? > buf.len() {
         return None;
     }
-    let mut out = Vec::with_capacity(cnt.min(256));
-    for i in 0..cnt {
-        if let Some(t) = fb_deref(buf, data_start + i * 4) {
-            out.push(t);
-        }
-    }
-    Some((out, raw_cnt))
-}
-
-type ArrowBlockTuple = (i64, i32, i64);
-
-fn fb_read_block_tuples(
-    buf: &[u8],
-    table_pos: usize,
-    slot: usize,
-    cap: usize,
-) -> Option<(Vec<ArrowBlockTuple>, usize)> {
-    let vpos = fb_table_field_table(buf, table_pos, slot)?;
-    if vpos + 4 > buf.len() {
-        return None;
-    }
-    let raw_cnt = le_u32(buf, vpos) as usize;
-    let cnt = raw_cnt.min(cap);
-    let data_start = vpos + 4;
-    let total = cnt.checked_mul(24)?;
-    if data_start.checked_add(total)? > buf.len() {
-        return None;
-    }
-    let mut out = Vec::with_capacity(cnt.min(512));
-    for i in 0..cnt {
-        let s = data_start + i * 24;
-        let blk = &buf[s..s + 24];
-        out.push((le_i64(blk, 0), le_i32(blk, 8), le_i64(blk, 16)));
-    }
+    let out = (0..cnt).filter_map(|i| fb_deref(buf, data_start + i * 4)).collect();
     Some((out, raw_cnt))
 }
 
@@ -724,8 +543,8 @@ fn fb_field_node_span(
     buf: &[u8],
     field_pos: usize,
     depth: usize,
-    memo: &mut std::collections::HashMap<usize, (usize, bool)>,
-    visiting: &mut std::collections::HashSet<usize>,
+    memo: &mut HashMap<usize, (usize, bool)>,
+    visiting: &mut HashSet<usize>,
     visits: &mut usize,
 ) -> (usize, bool) {
     if let Some(&cached) = memo.get(&field_pos) {
@@ -736,12 +555,10 @@ fn fb_field_node_span(
     }
     *visits += 1;
     let (children, raw_ch_cnt) = fb_table_offset_vec(buf, field_pos, 5).unwrap_or_default();
-    let mut truncated = raw_ch_cnt > MAX_ARROW_FIELDS;
-    let mut span = 1usize;
+    let (mut span, mut truncated) = (1usize, raw_ch_cnt > MAX_ARROW_FIELDS);
     for cp in children {
         let (cs, ct) = fb_field_node_span(buf, cp, depth + 1, memo, visiting, visits);
-        span = span.saturating_add(cs);
-        truncated |= ct;
+        (span, truncated) = (span.saturating_add(cs), truncated | ct);
     }
     visiting.remove(&field_pos);
     memo.insert(field_pos, (span, truncated));
@@ -754,14 +571,10 @@ fn parse_fb_schema(buf: &[u8], schema_pos: usize) -> (Vec<ArrowFieldMeta>, bool)
     };
     let mut schema_capped = raw_total > MAX_ARROW_FIELDS;
     let mut out = Vec::with_capacity(field_positions.len());
-    let mut cum_node_offset = 0usize;
-    let mut offsets_invalid = false;
-    let mut span_memo = std::collections::HashMap::new();
-    let mut span_visiting = std::collections::HashSet::new();
-    let mut span_visits = 0usize;
+    let (mut cum_node_offset, mut offsets_invalid, mut span_visits) = (0usize, false, 0usize);
+    let (mut span_memo, mut span_visiting) = (HashMap::new(), HashSet::new());
+
     for fp in field_positions {
-        // Once any preceding nested struct/list exceeded child/visit caps, mark subsequent
-        // `node_offset`s unknown (`usize::MAX`) so we report `null_count: None` instead of false `0`!
         let node_offset = if offsets_invalid { usize::MAX } else { cum_node_offset };
         if !offsets_invalid {
             let (fspan, ftrunc) = fb_field_node_span(
@@ -773,8 +586,7 @@ fn parse_fb_schema(buf: &[u8], schema_pos: usize) -> (Vec<ArrowFieldMeta>, bool)
                 &mut span_visits,
             );
             if ftrunc {
-                offsets_invalid = true;
-                schema_capped = true;
+                (offsets_invalid, schema_capped) = (true, true);
             } else {
                 cum_node_offset = cum_node_offset.saturating_add(fspan);
             }
@@ -783,14 +595,10 @@ fn parse_fb_schema(buf: &[u8], schema_pos: usize) -> (Vec<ArrowFieldMeta>, bool)
         let nullable = fb_table_u8(buf, fp, 1).unwrap_or(0) != 0;
         let type_tag = fb_table_u8(buf, fp, 2).unwrap_or(0);
         let type_tbl = fb_table_field_table(buf, fp, 3);
-        let has_dict = fb_slot_offset(buf, fp, 4).is_some();
-        let has_children = fb_table_offset_vec(buf, fp, 5).is_some_and(|(v, _)| !v.is_empty());
-        let mut int_bits = 64;
-        let mut int_signed = true;
-        // FlatBuffers Schema.fbs default for `FloatingPoint.precision` is `HALF` (`0`)!
-        let mut fp_prec = 0i16;
-        let dtype = match type_tag {
-            1 => "null".to_string(),
+        let has_dict_or_children = fb_slot_offset(buf, fp, 4).is_some()
+            || fb_table_offset_vec(buf, fp, 5).is_some_and(|(v, _)| !v.is_empty());
+        let (mut int_bits, mut int_signed, mut fp_prec) = (64, true, 0i16);
+        let dtype: String = match type_tag {
             2 => {
                 if let Some(tp) = type_tbl {
                     int_bits = fb_table_i32(buf, tp, 0).unwrap_or(0);
@@ -799,35 +607,37 @@ fn parse_fb_schema(buf: &[u8], schema_pos: usize) -> (Vec<ArrowFieldMeta>, bool)
                 format!("{}{int_bits}", if int_signed { "int" } else { "uint" })
             }
             3 => {
-                if let Some(tp) = type_tbl {
-                    fp_prec = fb_table_i16(buf, tp, 0).unwrap_or(0);
-                }
+                fp_prec = type_tbl.and_then(|tp| fb_table_i16(buf, tp, 0)).unwrap_or(0);
                 match fp_prec {
-                    0 => "float16".to_string(),
-                    1 => "float32".to_string(),
-                    _ => "float64".to_string(),
+                    0 => "float16",
+                    1 => "float32",
+                    _ => "float64",
                 }
+                .into()
             }
-            4 => "binary".to_string(),
-            5 => "utf8".to_string(),
-            6 => "bool".to_string(),
-            7 => "decimal".to_string(),
             8 => {
-                // FlatBuffers Schema.fbs default for `Date.unit` is `MILLISECOND` (`1` = `date64`)!
                 let unit = type_tbl.and_then(|tp| fb_table_i16(buf, tp, 0)).unwrap_or(1);
                 int_bits = if unit == 0 { 32 } else { 64 };
-                if unit == 0 { "date32".to_string() } else { "date64".to_string() }
+                if unit == 0 { "date32" } else { "date64" }.into()
             }
-            9 => "time".to_string(),
-            10 => "timestamp".to_string(),
-            12 | 21 => "list".to_string(),
-            13 => "struct".to_string(),
-            15 => "fixed_binary".to_string(),
-            17 => "map".to_string(),
-            19 => "large_binary".to_string(),
-            20 => "large_utf8".to_string(),
-            24 => "utf8_view".to_string(),
-            _ => "arrow_any".to_string(),
+            t => match t {
+                1 => "null",
+                4 => "binary",
+                5 => "utf8",
+                6 => "bool",
+                7 => "decimal",
+                9 => "time",
+                10 => "timestamp",
+                12 | 21 => "list",
+                13 => "struct",
+                15 => "fixed_binary",
+                17 => "map",
+                19 => "large_binary",
+                20 => "large_utf8",
+                24 => "utf8_view",
+                _ => "arrow_any",
+            }
+            .into(),
         };
         out.push(ArrowFieldMeta {
             name,
@@ -837,37 +647,31 @@ fn parse_fb_schema(buf: &[u8], schema_pos: usize) -> (Vec<ArrowFieldMeta>, bool)
             int_signed,
             fp_prec,
             nullable,
-            has_dict_or_children: has_dict || has_children,
+            has_dict_or_children,
             node_offset,
         });
     }
     (out, schema_capped)
 }
 
-type IpcBatchInfo = (u64, Vec<u64>, Option<&'static str>, Vec<(u64, u64)>);
-
 fn parse_ipc_message_batch(mbuf: &[u8]) -> Option<IpcBatchInfo> {
     let start = if mbuf.len() >= 8 && le_u32(mbuf, 0) == 0xffff_ffff { 8 } else { 4 };
-    if start >= mbuf.len() {
-        return None;
-    }
-    let slice = &mbuf[start..];
-    let mroot = fb_root_table(slice)?;
-    parse_ipc_message_batch_inner(slice, mroot)
+    let slice = mbuf.get(start..)?;
+    parse_ipc_message_batch_inner(slice, fb_root_table(slice)?)
 }
 
 fn parse_ipc_message_batch_inner(slice: &[u8], mroot: usize) -> Option<IpcBatchInfo> {
-    let htype = fb_table_u8(slice, mroot, 1).unwrap_or(0);
-    if htype != 3 {
+    if fb_table_u8(slice, mroot, 1).unwrap_or(0) != 3 {
         return None;
     }
     let rb = fb_table_field_table(slice, mroot, 2)?;
     let length = fb_table_i64(slice, rb, 0).unwrap_or(0).max(0) as u64;
-    let nodes = fb_table_struct_vec(slice, rb, 1, 16).unwrap_or_default();
-    let nulls: Vec<u64> = nodes.iter().map(|n| le_i64(n, 8).max(0) as u64).collect();
-    let bufs_raw = fb_table_struct_vec(slice, rb, 2, 16).unwrap_or_default();
-    let bufs: Vec<(u64, u64)> =
-        bufs_raw.iter().map(|b| (le_i64(b, 0).max(0) as u64, le_i64(b, 8).max(0) as u64)).collect();
+    let nulls = fb_map_structs(slice, rb, 1, 16, 32_768, |n| le_i64(n, 8).max(0) as u64)
+        .map_or_else(Vec::new, |(v, _)| v);
+    let bufs = fb_map_structs(slice, rb, 2, 16, 32_768, |b| {
+        (le_i64(b, 0).max(0) as u64, le_i64(b, 8).max(0) as u64)
+    })
+    .map_or_else(Vec::new, |(v, _)| v);
     let comp =
         fb_table_field_table(slice, rb, 3).map(|cp| match fb_table_u8(slice, cp, 0).unwrap_or(0) {
             0 => "LZ4_FRAME",
@@ -896,48 +700,30 @@ fn decode_uncompressed_arrow_samples(
     let mut per_col: Vec<Vec<String>> = Vec::with_capacity(fields.len());
 
     for fm in fields.iter().take(16) {
-        if fm.has_dict_or_children {
-            per_col.push(vec!["…".to_string(); want]);
-            break;
-        }
-        let nb = match fm.type_tag {
-            1 => 0,                  // Null array has 0 buffers
-            2 | 3 | 6 | 8 | 10 => 2, // [validity, values]
-            5 | 4 | 20 | 19 => 3,    // [validity, offsets, data]
-            _ => {
-                per_col.push(vec!["…".to_string(); want]);
-                break;
+        let nb = if fm.has_dict_or_children {
+            usize::MAX
+        } else {
+            match fm.type_tag {
+                1 => 0,
+                2 | 3 | 6 | 8 | 10 => 2,
+                5 | 4 | 20 | 19 => 3,
+                _ => usize::MAX,
             }
         };
-        if buf_idx + nb > bufs.len() {
-            per_col.push(vec!["…".to_string(); want]);
+        if nb == usize::MAX || buf_idx + nb > bufs.len() {
+            per_col.push(vec!["…".into(); want]);
             break;
         }
         let col_bufs = &bufs[buf_idx..buf_idx + nb];
         buf_idx += nb;
-
         let vals = if fm.type_tag == 1 {
-            vec!["NULL".to_string(); want]
+            vec!["NULL".into(); want]
         } else {
             decode_one_arrow_col(file, body_off, body_len, fm, col_bufs, want).unwrap_or_default()
         };
         per_col.push(vals);
     }
-
-    if per_col.iter().all(Vec::is_empty) {
-        return Vec::new();
-    }
-    let mut rows = Vec::with_capacity(want);
-    for r in 0..want {
-        let mut row = Vec::with_capacity(fields.len());
-        for c in 0..fields.len() {
-            row.push(
-                per_col.get(c).and_then(|v| v.get(r)).cloned().unwrap_or_else(|| "…".to_string()),
-            );
-        }
-        rows.push(row);
-    }
-    rows
+    crate::sketch::transpose_col_samples(&per_col, want, fields.len())
 }
 
 fn decode_one_arrow_col(
@@ -957,120 +743,90 @@ fn decode_one_arrow_col(
     }
     let is_valid = |r: usize| ((valid_byte[0] >> r) & 1) != 0;
 
+    let read_exact_at = |off: u64, n: usize| -> Option<Vec<u8>> {
+        let mut b = vec![0u8; n];
+        (pread_full(file, &mut b, off).ok()? >= n).then_some(b)
+    };
     let mut out = Vec::with_capacity(want);
     match fm.type_tag {
         6 => {
-            let mut db = [0u8; 1];
-            let _ = pread_full(file, &mut db, body_off + col_bufs[1].0).ok()?;
+            let db = read_exact_at(body_off + col_bufs[1].0, 1)?;
             for r in 0..want {
-                if !is_valid(r) {
-                    out.push("NULL".into());
+                out.push(if !is_valid(r) {
+                    "NULL".into()
                 } else {
-                    out.push((((db[0] >> r) & 1) != 0).to_string());
-                }
+                    (((db[0] >> r) & 1) != 0).to_string()
+                });
             }
         }
         2 | 8 | 10 => {
             if !matches!(fm.int_bits, 8 | 16 | 32 | 64) {
                 return None;
             }
-            let width = (fm.int_bits as usize) / 8;
-            let mut db = vec![0u8; width * want];
-            let got = pread_full(file, &mut db, body_off + col_bufs[1].0).ok()?;
-            if got < width * want {
-                return None;
-            }
+            let w = (fm.int_bits as usize) / 8;
+            let db = read_exact_at(body_off + col_bufs[1].0, w * want)?;
             for r in 0..want {
                 if !is_valid(r) {
                     out.push("NULL".into());
                     continue;
                 }
-                let s = &db[r * width..(r + 1) * width];
-                let txt = match (width, fm.int_signed) {
+                let s = &db[r * w..(r + 1) * w];
+                out.push(match (w, fm.int_signed) {
                     (1, true) => (s[0] as i8).to_string(),
                     (1, false) => s[0].to_string(),
                     (2, true) => i16::from_le_bytes([s[0], s[1]]).to_string(),
-                    (2, false) => u16::from_le_bytes([s[0], s[1]]).to_string(),
+                    (2, false) => le_u16(s, 0).to_string(),
                     (4, true) => le_i32(s, 0).to_string(),
                     (4, false) => le_u32(s, 0).to_string(),
                     (8, true) => le_i64(s, 0).to_string(),
-                    (8, false) => crate::sys::le_u64(s, 0).to_string(),
-                    _ => "?".into(),
-                };
-                out.push(txt);
+                    _ => le_u64(s, 0).to_string(),
+                });
             }
         }
         3 => {
-            let width = match fm.fp_prec {
+            let w = match fm.fp_prec {
                 0 => 2,
                 1 => 4,
                 _ => 8,
             };
-            let mut db = vec![0u8; width * want];
-            if pread_full(file, &mut db, body_off + col_bufs[1].0).ok()? < width * want {
-                return None;
-            }
+            let db = read_exact_at(body_off + col_bufs[1].0, w * want)?;
             for r in 0..want {
-                if !is_valid(r) {
-                    out.push("NULL".into());
-                } else if width == 2 {
-                    let bits = u16::from_le_bytes([db[r * 2], db[r * 2 + 1]]);
-                    out.push(format!("{:.4}", f16_to_f32(bits)));
-                } else if width == 4 {
-                    let f = f32::from_le_bytes(db[r * 4..r * 4 + 4].try_into().unwrap());
-                    out.push(format!("{f:.4}"));
+                out.push(if !is_valid(r) {
+                    "NULL".into()
+                } else if w == 2 {
+                    format!("{:.4}", f16_to_f32(le_u16(&db, r * 2)))
+                } else if w == 4 {
+                    format!("{:.4}", f32::from_le_bytes(db[r * 4..r * 4 + 4].try_into().unwrap()))
                 } else {
-                    let f = f64::from_le_bytes(db[r * 8..r * 8 + 8].try_into().unwrap());
-                    out.push(format!("{f:.4}"));
-                }
+                    format!("{:.4}", f64::from_le_bytes(db[r * 8..r * 8 + 8].try_into().unwrap()))
+                });
             }
         }
-        5 | 4 => {
-            let mut ob = vec![0u8; (want + 1) * 4];
-            if pread_full(file, &mut ob, body_off + col_bufs[1].0).ok()? < (want + 1) * 4 {
-                return None;
-            }
-            let o0 = le_i32(&ob, 0).max(0) as u64;
-            let o_end = le_i32(&ob, want * 4).max(0) as u64;
-            let span = (o_end.saturating_sub(o0)).min(16 * 1024) as usize;
-            let mut str_buf = vec![0u8; span];
+        5 | 4 | 20 | 19 => {
+            let off_w = if matches!(fm.type_tag, 5 | 4) { 4usize } else { 8usize };
+            let ob = read_exact_at(body_off + col_bufs[1].0, (want + 1) * off_w)?;
+            let read_off = |i: usize| {
+                if off_w == 4 {
+                    le_i32(&ob, i * 4).max(0) as u64
+                } else {
+                    le_i64(&ob, i * 8).max(0) as u64
+                }
+            };
+            let (o0, o_end) = (read_off(0), read_off(want));
+            let mut str_buf = vec![0u8; o_end.saturating_sub(o0).min(16 * 1024) as usize];
             let _ = pread_full(file, &mut str_buf, body_off + col_bufs[2].0 + o0).ok()?;
             for r in 0..want {
-                if !is_valid(r) {
-                    out.push("NULL".into());
-                    continue;
-                }
-                let a = (le_i32(&ob, r * 4).max(0) as u64).saturating_sub(o0) as usize;
-                let b = (le_i32(&ob, (r + 1) * 4).max(0) as u64).saturating_sub(o0) as usize;
-                if b <= str_buf.len() && a <= b {
-                    out.push(clamp_cell_str(&String::from_utf8_lossy(&str_buf[a..b]), 40));
+                let (a, b) = (
+                    read_off(r).saturating_sub(o0) as usize,
+                    read_off(r + 1).saturating_sub(o0) as usize,
+                );
+                out.push(if !is_valid(r) {
+                    "NULL".into()
+                } else if b <= str_buf.len() && a <= b {
+                    clamp_cell_str(&String::from_utf8_lossy(&str_buf[a..b]), 40)
                 } else {
-                    out.push("…".into());
-                }
-            }
-        }
-        20 | 19 => {
-            let mut ob = vec![0u8; (want + 1) * 8];
-            if pread_full(file, &mut ob, body_off + col_bufs[1].0).ok()? < (want + 1) * 8 {
-                return None;
-            }
-            let o0 = le_i64(&ob, 0).max(0) as u64;
-            let o_end = le_i64(&ob, want * 8).max(0) as u64;
-            let span = (o_end.saturating_sub(o0)).min(16 * 1024) as usize;
-            let mut str_buf = vec![0u8; span];
-            let _ = pread_full(file, &mut str_buf, body_off + col_bufs[2].0 + o0).ok()?;
-            for r in 0..want {
-                if !is_valid(r) {
-                    out.push("NULL".into());
-                    continue;
-                }
-                let a = (le_i64(&ob, r * 8).max(0) as u64).saturating_sub(o0) as usize;
-                let b = (le_i64(&ob, (r + 1) * 8).max(0) as u64).saturating_sub(o0) as usize;
-                if b <= str_buf.len() && a <= b {
-                    out.push(clamp_cell_str(&String::from_utf8_lossy(&str_buf[a..b]), 40));
-                } else {
-                    out.push("…".into());
-                }
+                    "…".into()
+                });
             }
         }
         _ => return None,
@@ -1079,20 +835,18 @@ fn decode_one_arrow_col(
 }
 
 fn f16_to_f32(bits: u16) -> f32 {
-    let sign = u32::from(bits >> 15) << 31;
-    let exp = u32::from((bits >> 10) & 0x1f);
-    let mant = u32::from(bits & 0x03ff);
+    let (sign, exp, mant) =
+        (u32::from(bits >> 15) << 31, u32::from((bits >> 10) & 0x1f), u32::from(bits & 0x03ff));
     if exp == 0 {
         if mant == 0 {
             return f32::from_bits(sign);
         }
-        let mag = (mant as f32) * f32::from_bits(0x3380_0000); // exact 2^-24
+        let mag = (mant as f32) * f32::from_bits(0x3380_0000);
         return if sign != 0 { -mag } else { mag };
     }
-    let f_bits = if exp == 31 {
+    f32::from_bits(if exp == 31 {
         sign | (0xff << 23) | (mant << 13)
     } else {
         sign | ((exp + 112) << 23) | (mant << 13)
-    };
-    f32::from_bits(f_bits)
+    })
 }

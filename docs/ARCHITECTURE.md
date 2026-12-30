@@ -9,7 +9,8 @@ The crate is one library (`zenpeek`) and one binary (`zpeek`). Direct dependenci
 | File | Job |
 | :--- | :--- |
 | `src/main.rs`, `src/cli.rs` | Argument parsing, exit codes, output mode |
-| `src/tools.rs` | Format dispatch (`inspect_target`), `--doctor`, `--verify`, `--bench`, `--update`, `--uninstall` |
+| `src/tools.rs` | Format dispatch (`inspect_target`), `--doctor`, `--verify`, `--bench`, `--uninstall` |
+| `src/self_update.rs` | SHA-256-verified GitHub Releases `--update` and 24h background `--auto-update` |
 | `src/hazards.rs` | Format classifier, scope boundary, hazard type |
 | `src/parquet.rs` | Thrift Compact footer reader, page decoder, shard rollup |
 | `src/sqlite.rs` | B-tree reader and read-only WAL overlay |
@@ -32,7 +33,7 @@ The crate is one library (`zenpeek`) and one binary (`zpeek`). Direct dependenci
 6. If the file did not change while it was being read, save the result.
 7. Render the card.
 
-All file reads use positional I/O (`pread` on Unix, `seek_read` on Windows). Nothing is memory-mapped, so another process truncating the file cannot raise `SIGBUS`.
+All file reads use positional I/O (`pread` on Unix, `seek_read` on per-worker file handles on Windows 10 / Windows Server 2016+ `x86_64` and `ARM64`). Nothing is memory-mapped, so another process truncating the file cannot raise `SIGBUS`.
 
 ### Exit codes
 
@@ -60,7 +61,7 @@ Binary formats need a real path because their metadata is found by seeking. Pipe
 
 ### Parquet
 
-- Read a 16 KiB tail probe, check `PAR1`, and find the footer length. Footers that do not fit are read into one shared buffer, up to 4 MiB.
+- Read a 64 KiB tail probe, check `PAR1`, and find the footer length. Footers that do not fit are read into a bounded buffer, up to 4 MiB.
 - Parse the Thrift Compact `FileMetaData` in place and fold row-group statistics into per-column totals. The footer is never expanded into a full object tree.
 - Decode up to three sample rows from the first row group, for at most 16 columns, reading at most 256 KiB per column. Supported page data: `PLAIN`, `RLE_DICTIONARY`, and `DELTA_BINARY_PACKED`, with Snappy, Zstd, Gzip, or LZ4_RAW.
 - For a folder, collect up to 4,096 shards across at most 6 nested partition levels, skipping symlinks and hidden folders. Up to four workers read footers and merge statistics. Shards whose columns differ from the first shard raise `SCHEMA_DRIFT` (first five shown per run).
@@ -130,7 +131,7 @@ Not detected in 0.1.0: numeric-looking IDs with leading zeros, and integers abov
 Entries live in `${XDG_CACHE_HOME:-~/.cache}/zpeek/v1` (`%LOCALAPPDATA%\zpeek\v1` on Windows).
 
 - An entry matches only if device, inode, size, modification time, change time, and hashes of the first and last 4 KiB all agree. Quick and `--full` results are stored separately.
-- Entries (`ZPEEKID1`) carry a 64-bit keyed tag: a SipHash-2-4 tag over a keyed 64-bit digest of the entry. The 128-bit key (`zpeek.key`) comes from the operating system's random source.
+- Entries (`ZPEEKID2`) carry a 64-bit keyed tag: a SipHash-2-4 tag over a keyed 64-bit digest of the entry. The 128-bit key (`zpeek.key`) comes from the operating system's random source.
 - The key is published by atomic rename while holding a file lock, so concurrent readers never see a partial key or an extra hard link.
 - Directories are `0700` and files `0600`. Files are opened with `O_NOFOLLOW` and must belong to the current user with a single link.
 - Any mismatch is treated as a miss, never as an error.
@@ -143,16 +144,27 @@ Worker count is the smallest of the CPU count, the engine's own cap (four for Pa
 
 Temporary file names include a random per-process value, so containers that all run as PID 1 cannot collide in a shared cache.
 
-## 7. Environment variables
+## 7. Self-update and 24h auto-update
+
+Standalone user installs check GitHub Releases over HTTPS at most once every 24 hours in a detached background child (`zpeek --update --quiet-auto`), gated by `autoupdate.stamp` and `autoupdate.lock` in the private cache directory. Explicit upgrades run via `zpeek --update [--check] [--force]`.
+
+- Every downloaded archive (`.tar.gz` on Linux and macOS, `.zip` on Windows 10 / Server 2016+ `x86_64` and `ARM64`) is verified in pure Rust (`src/auth.rs`) against `SHA256SUMS`, checked for links/special files and path traversal before extraction, tested with `--version`, synced to disk, and swapped into place atomically.
+- Package-managed binaries (Homebrew, Nix, Cargo, Scoop, Chocolatey, Winget, system `/usr/bin` paths), local Cargo `target/` builds, elevated setuid/setgid processes, and CI/test runs are skipped automatically.
+- Opt out persistently with `zpeek --auto-update off` (stored in `${XDG_CONFIG_HOME:-~/.config}/zpeek/config` or `%APPDATA%\zpeek\config`), or via `ZPEEK_NO_AUTO_UPDATE=1`, `ZPEEK_AUTO_UPDATE=0`, or `ZPEEK_OFFLINE=1`.
+
+## 8. Environment variables
 
 | Variable | Effect |
 | :--- | :--- |
 | `ZPEEK_CACHE_DIR` | Absolute path for the cache |
 | `ZPEEK_CACHE_MAX_MB` | Cache size limit, default `256` |
+| `ZPEEK_CONFIG_DIR` | Absolute path for `zpeek` configuration |
 | `ZPEEK_THREADS` | Worker count, up to 16 |
-| `ZPEEK_SWARM=1` | One worker |
+| `ZPEEK_SWARM=1` | One worker, no background auto-update |
 | `ZPEEK_ALLOW_UMBRELLA=1` | Allow very broad folders |
 | `ZPEEK_EXTRA_UMBRELLA_DIRS` | More folders to refuse, as a path list |
 | `ZPEEK_TELEMETRY=1` | Record local counters for `--stats` |
-| `ZPEEK_OFFLINE=1` | Make `--update` skip its network check |
+| `ZPEEK_NO_AUTO_UPDATE=1` | Disable background 24h GitHub Releases update checks |
+| `ZPEEK_AUTO_UPDATE` | Override persisted auto-update config (`1`/`0`, `on`/`off`) |
+| `ZPEEK_OFFLINE=1` | Disable both background auto-update and explicit `--update` |
 | `NO_COLOR` | Disable color |

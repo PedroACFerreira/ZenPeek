@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::sys::{atomic_write_private, json_quote};
+use crate::sys::atomic_write_private;
 
 pub const EMBEDDED_SKILL_MD: &str = r#"---
 name: zenpeek
@@ -73,28 +73,26 @@ fn agent_home_dir() -> Option<PathBuf> {
 
 pub fn discover_agents() -> Vec<AgentTarget> {
     let Some(home) = agent_home_dir() else { return Vec::new() };
-    let specs: &[(&str, &str, &str)] = &[
-        ("Claude Code", ".claude", ".claude/skills/zenpeek/SKILL.md"),
-        ("Codex", ".codex", ".codex/skills/zenpeek/SKILL.md"),
-        ("Cursor", ".cursor", ".cursor/skills/zenpeek/SKILL.md"),
-        ("Grok Build", ".grok", ".grok/skills/zenpeek/SKILL.md"),
-        ("Shared Agents", ".agents", ".agents/skills/zenpeek/SKILL.md"),
-        ("Antigravity", ".gemini/antigravity", ".gemini/antigravity/skills/zenpeek/SKILL.md"),
-        ("OpenCode", ".config/opencode", ".config/opencode/skills/zenpeek/SKILL.md"),
-        ("Aider", ".aider", ".aider/skills/zenpeek/SKILL.md"),
-        ("Raptor", ".raptor", ".raptor/skills/zenpeek/SKILL.md"),
-    ];
-
-    specs
-        .iter()
-        .map(|(name, root_rel, skill_rel)| {
-            let root_dir = home.join(root_rel);
-            let skill_file = home.join(skill_rel);
-            let root_present = root_dir.is_dir();
-            let skill_wired = is_wired_skill(&skill_file);
-            AgentTarget { name, root_dir, skill_file, root_present, skill_wired }
-        })
-        .collect()
+    [
+        ("Claude Code", ".claude"),
+        ("Codex", ".codex"),
+        ("Cursor", ".cursor"),
+        ("Grok Build", ".grok"),
+        ("Shared Agents", ".agents"),
+        ("Antigravity", ".gemini/antigravity"),
+        ("OpenCode", ".config/opencode"),
+        ("Aider", ".aider"),
+        ("Raptor", ".raptor"),
+    ]
+    .into_iter()
+    .map(|(name, rel)| {
+        let root_dir = crate::sys::canonicalize_existing_prefix(&home.join(rel));
+        let root_present = root_dir.is_dir() && !crate::sys::is_volatile_tmp_path(&root_dir);
+        let skill_file = root_dir.join("skills/zenpeek/SKILL.md");
+        let skill_wired = root_present && is_wired_skill(&skill_file);
+        AgentTarget { name, root_dir, skill_file, root_present, skill_wired }
+    })
+    .collect()
 }
 
 fn read_skill_bounded(path: &Path) -> Option<String> {
@@ -128,23 +126,20 @@ pub fn audit_and_optionally_fix(fix: bool, json: bool, out: &mut dyn Write) -> i
     }
 
     if json {
-        let mut s = format!(
-            "{{\"tool\":\"zpeek\",\"fix_applied\":{fix},\"newly_wired\":{fixed_count},\"agents\":["
-        );
-        for (i, t) in targets.iter().enumerate() {
-            if i > 0 {
-                s.push(',');
-            }
-            s.push_str(&format!(
-                "{{\"name\":{},\"installed\":{},\"wired\":{},\"skill_path\":{}}}",
-                json_quote(t.name),
-                t.root_present,
-                t.skill_wired,
-                json_quote(&t.skill_file.display().to_string()),
-            ));
-        }
-        s.push_str("]}\n");
-        return out.write_all(s.as_bytes());
+        let mut jb = crate::sys::JsonBuf::with_capacity(512);
+        jb.raw("{\"tool\":\"zpeek\"")
+            .kv_bool(",", "fix_applied", fix)
+            .kv_u64(",", "newly_wired", fixed_count as u64)
+            .raw(",\"agents\":[")
+            .arr(&targets, |jb, t| {
+                jb.kv_str("{", "name", t.name)
+                    .kv_bool(",", "installed", t.root_present)
+                    .kv_bool(",", "wired", t.skill_wired)
+                    .kv_str(",", "skill_path", &t.skill_file.display().to_string())
+                    .ch('}');
+            })
+            .raw("]}\n");
+        return out.write_all(jb.0.as_bytes());
     }
 
     writeln!(out, "zpeek --audit-agents{}", if fix { " --fix" } else { "" })?;

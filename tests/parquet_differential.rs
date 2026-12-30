@@ -2,8 +2,19 @@ use std::{fs, process::Command};
 
 use zenpeek::{inspect_target, sys::TestScratchDir};
 
+fn has_duckdb() -> bool {
+    let ok = Command::new("duckdb").arg("--version").output().is_ok_and(|o| o.status.success());
+    if !ok && std::env::var_os("ZPEEK_REQUIRE_REF_TOOLS").is_some_and(|v| v == "1") {
+        panic!("duckdb is required when ZPEEK_REQUIRE_REF_TOOLS=1");
+    }
+    ok
+}
+
 #[test]
 fn parquet_matches_duckdb_ground_truth_across_codecs_and_hive_shards() {
+    if !has_duckdb() {
+        return;
+    }
     let scratch = TestScratchDir::new("pq-diff");
 
     for codec in ["SNAPPY", "ZSTD", "GZIP", "UNCOMPRESSED"] {
@@ -68,4 +79,128 @@ fn parquet_matches_duckdb_ground_truth_across_codecs_and_hive_shards() {
         "expected cross-shard SCHEMA_DRIFT hazard, got: {:?}",
         lake.hazards
     );
+}
+
+#[test]
+fn multi_rg_partial_stats_invalidates_missing_rg_but_preserves_all_null_rg() {
+    fn push_uvar(v: &mut Vec<u8>, mut n: u64) {
+        while n >= 0x80 {
+            v.push(((n as u8) & 0x7f) | 0x80);
+            n >>= 7;
+        }
+        v.push(n as u8);
+    }
+    fn push_zz32(v: &mut Vec<u8>, n: i32) {
+        push_uvar(v, ((n << 1) ^ (n >> 31)) as u32 as u64);
+    }
+    fn push_zz64(v: &mut Vec<u8>, n: i64) {
+        push_uvar(v, ((n << 1) ^ (n >> 63)) as u64);
+    }
+    fn push_bin(v: &mut Vec<u8>, s: &[u8]) {
+        push_uvar(v, s.len() as u64);
+        v.extend_from_slice(s);
+    }
+    fn encode_col_chunk(
+        num_values: i64,
+        stats: Option<(Option<i64>, Option<i64>, Option<i64>)>,
+    ) -> Vec<u8> {
+        let mut c = Vec::new();
+        c.push(0x3c);
+        c.push(0x15);
+        push_zz32(&mut c, 2);
+        c.push(0x29);
+        c.push(0x18);
+        push_bin(&mut c, b"a");
+        c.push(0x15);
+        push_zz32(&mut c, 0);
+        c.push(0x16);
+        push_zz64(&mut c, num_values);
+        c.push(0x16);
+        push_zz64(&mut c, 32);
+        c.push(0x16);
+        push_zz64(&mut c, 32);
+        c.push(0x26);
+        push_zz64(&mut c, 4);
+        if let Some((nc, mn, mx)) = stats {
+            c.push(0x3c);
+            let mut prev = 0i16;
+            if let Some(n) = nc {
+                c.push((((3 - prev) as u8) << 4) | 6);
+                push_zz64(&mut c, n);
+                prev = 3;
+            }
+            if let Some(x) = mx {
+                c.push((((5 - prev) as u8) << 4) | 8);
+                push_bin(&mut c, &x.to_le_bytes());
+                prev = 5;
+            }
+            if let Some(m) = mn {
+                c.push((((6 - prev) as u8) << 4) | 8);
+                push_bin(&mut c, &m.to_le_bytes());
+            }
+            c.push(0x00);
+        }
+        c.push(0x00);
+        c.push(0x00);
+        c
+    }
+    fn wrap_two_rg_parquet(rg1_stats: Option<(Option<i64>, Option<i64>, Option<i64>)>) -> Vec<u8> {
+        let mut f = Vec::new();
+        f.push(0x15);
+        push_zz32(&mut f, 1);
+        f.push(0x19);
+        f.push(0x2c);
+        f.push(0x48);
+        push_bin(&mut f, b"schema");
+        f.push(0x15);
+        push_zz32(&mut f, 1);
+        f.push(0x00);
+        f.push(0x15);
+        push_zz32(&mut f, 2);
+        f.push(0x25);
+        push_zz32(&mut f, 1);
+        f.push(0x18);
+        push_bin(&mut f, b"a");
+        f.push(0x00);
+        f.push(0x16);
+        push_zz64(&mut f, 8);
+        f.push(0x19);
+        f.push(0x2c);
+        for stats in [Some((Some(1), Some(10), Some(40))), rg1_stats] {
+            f.push(0x19);
+            f.push(0x1c);
+            f.extend_from_slice(&encode_col_chunk(4, stats));
+            f.push(0x16);
+            push_zz64(&mut f, 32);
+            f.push(0x16);
+            push_zz64(&mut f, 4);
+            f.push(0x00);
+        }
+        f.push(0x00);
+
+        let mut pq = Vec::with_capacity(f.len() + 12);
+        pq.extend_from_slice(b"PAR1");
+        pq.extend_from_slice(&f);
+        pq.extend_from_slice(&(f.len() as u32).to_le_bytes());
+        pq.extend_from_slice(b"PAR1");
+        pq
+    }
+
+    let scratch = TestScratchDir::new("pq-multirg");
+    let p_missing = scratch.path().join("missing.parquet");
+    fs::write(&p_missing, wrap_two_rg_parquet(None)).unwrap();
+    let xr_m = inspect_target(&p_missing, false, false).unwrap();
+    let col_m = &xr_m.tables[0].columns[0];
+    assert_eq!(col_m.null_count, None);
+    assert_eq!(col_m.null_pct, None);
+    assert_eq!(col_m.min_val, None);
+    assert_eq!(col_m.max_val, None);
+
+    let p_allnull = scratch.path().join("allnull.parquet");
+    fs::write(&p_allnull, wrap_two_rg_parquet(Some((Some(4), None, None)))).unwrap();
+    let xr_n = inspect_target(&p_allnull, false, false).unwrap();
+    let col_n = &xr_n.tables[0].columns[0];
+    assert_eq!(col_n.null_count, Some(5));
+    assert_eq!(col_n.min_val.as_deref(), Some("10"));
+    assert_eq!(col_n.max_val.as_deref(), Some("40"));
 }

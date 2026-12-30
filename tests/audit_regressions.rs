@@ -9,6 +9,14 @@ use zenpeek::{
     tools::{inspect_target, run_verify},
 };
 
+fn has_ref_tool(bin: &str, args: &[&str]) -> bool {
+    let ok = Command::new(bin).args(args).output().is_ok_and(|o| o.status.success());
+    if !ok && std::env::var_os("ZPEEK_REQUIRE_REF_TOOLS").is_some_and(|v| v == "1") {
+        panic!("{bin} is required when ZPEEK_REQUIRE_REF_TOOLS=1");
+    }
+    ok
+}
+
 #[test]
 fn jsonl_trailing_backslash_and_bom_never_panic() {
     assert_eq!(find_lone_json_surrogate(b"{\"a\":\"trailing\\"), None);
@@ -24,6 +32,9 @@ fn jsonl_trailing_backslash_and_bom_never_panic() {
 
 #[test]
 fn sqlite_without_rowid_interior_pages_and_keyword_prefixed_columns_match_sqlite3() {
+    if !has_ref_tool("sqlite3", &["--version"]) {
+        return;
+    }
     let scratch = TestScratchDir::new("sqlite-regressions");
     let db_path = scratch.path().join("edge.sqlite");
 
@@ -71,6 +82,9 @@ fn sqlite_without_rowid_interior_pages_and_keyword_prefixed_columns_match_sqlite
 
 #[test]
 fn parquet_nullable_sample_alignment_and_duckdb_dash_prefixed_filename() {
+    if !has_ref_tool("duckdb", &["--version"]) {
+        return;
+    }
     let scratch = TestScratchDir::new("pq-null-align");
     let pq_path = scratch.path().join("nullable.parquet");
     let q = format!(
@@ -95,8 +109,10 @@ fn parquet_nullable_sample_alignment_and_duckdb_dash_prefixed_filename() {
 
 #[test]
 fn wide_csv_caps_columns_and_preserves_64bit_int_precision_and_safe_purge() {
+    #[cfg(unix)]
     assert!(is_volatile_tmp_path(Path::new("//tmp/bad")));
     assert!(is_volatile_tmp_path(Path::new("/var/../tmp/bad")));
+    assert!(is_volatile_tmp_path(Path::new(r"C:\Windows\Temp\bad")));
 
     let scratch = TestScratchDir::new("wide-csv");
     let csv_path = scratch.path().join("wide.csv");
@@ -128,7 +144,7 @@ fn wide_csv_caps_columns_and_preserves_64bit_int_precision_and_safe_purge() {
     fs::write(&keep, b"safe").unwrap();
     fs::write(&zp, b"idx").unwrap();
 
-    let isolated_bin = scratch.path().join("zpeek");
+    let isolated_bin = scratch.path().join(if cfg!(windows) { "zpeek.exe" } else { "zpeek" });
     fs::copy(env!("CARGO_BIN_EXE_zpeek"), &isolated_bin).unwrap();
     let out = Command::new(&isolated_bin)
         .env("ZPEEK_CACHE_DIR", &custom_cache)
@@ -144,6 +160,9 @@ fn wide_csv_caps_columns_and_preserves_64bit_int_precision_and_safe_purge() {
 
 #[test]
 fn round2_parquet_exact_decimal128_and_many_row_groups_and_arrow_nested_nulls() {
+    if !has_ref_tool("python3", &["-c", "import pyarrow"]) {
+        return;
+    }
     let scratch = TestScratchDir::new("r2-pq-arrow");
 
     // 1. Parquet DECIMAL(38,18) exact integer formatting + 80 row groups (`> 65k` chunk free streaming!)
@@ -224,8 +243,9 @@ fn round2_csv_multiline_mid_window_and_sqlite_utf8_virtual_cols_and_dotfile_safe
     );
 
     // 2. SQLite UTF-8 quoted identifier `"ação"`, `VIRTUAL` generated column, & `ALTER TABLE ADD COLUMN DEFAULT`!
-    let db_p = scratch.path().join("utf8_virt.sqlite");
-    let sql = r#"
+    if has_ref_tool("sqlite3", &["--version"]) {
+        let db_p = scratch.path().join("utf8_virt.sqlite");
+        let sql = r#"
         CREATE TABLE items (
             id INTEGER PRIMARY KEY,
             "ação" TEXT NOT NULL,
@@ -235,12 +255,13 @@ fn round2_csv_multiline_mid_window_and_sqlite_utf8_virtual_cols_and_dotfile_safe
         INSERT INTO items (id, "ação", label) VALUES (5, 'olá', 'kept');
         ALTER TABLE items ADD COLUMN status TEXT DEFAULT 'active';
     "#;
-    assert!(Command::new("sqlite3").arg(&db_p).arg(sql).status().unwrap().success());
-    let sx = inspect_target(&db_p, true, false).unwrap();
-    let stbl = &sx.tables[0];
-    let cnames: Vec<&str> = stbl.columns.iter().map(|c| c.name.as_str()).collect();
-    assert_eq!(cnames, vec!["id", "ação", "doubled", "label", "status"]);
-    assert_eq!(stbl.sample_rows[0], vec!["5", "olá", "…", "kept", "active"]);
+        assert!(Command::new("sqlite3").arg(&db_p).arg(sql).status().unwrap().success());
+        let sx = inspect_target(&db_p, true, false).unwrap();
+        let stbl = &sx.tables[0];
+        let cnames: Vec<&str> = stbl.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(cnames, vec!["id", "ação", "doubled", "label", "status"]);
+        assert_eq!(stbl.sample_rows[0], vec!["5", "olá", "…", "kept", "active"]);
+    }
 
     // 3. User dotfile `.keep_user_dotfile` preserved by `--uninstall --purge` + dangling `/tmp` symlink caught!
     #[cfg(unix)]
@@ -255,7 +276,7 @@ fn round2_csv_multiline_mid_window_and_sqlite_utf8_virtual_cols_and_dotfile_safe
     fs::create_dir_all(&custom_cache).unwrap();
     let dot_keep = custom_cache.join(".keep_user_dotfile");
     fs::write(&dot_keep, b"do_not_delete").unwrap();
-    let isolated_bin = scratch.path().join("zpeek");
+    let isolated_bin = scratch.path().join(if cfg!(windows) { "zpeek.exe" } else { "zpeek" });
     fs::copy(env!("CARGO_BIN_EXE_zpeek"), &isolated_bin).unwrap();
     let out = Command::new(&isolated_bin)
         .env("ZPEEK_CACHE_DIR", &custom_cache)
@@ -336,8 +357,9 @@ fn round3_csv_unquoted_seam_compressed_eof_and_high_ratio_wide_jsonl_sqlite_ddl_
     );
 
     // 5. SQLite quoted table name with parentheses `"Sales (2024)"` + table-level `PRIMARY KEY("id" AUTOINCREMENT)`!
-    let db_p = scratch.path().join("parens_autoinc.sqlite");
-    let sql = r#"
+    if has_ref_tool("sqlite3", &["--version"]) {
+        let db_p = scratch.path().join("parens_autoinc.sqlite");
+        let sql = r#"
         CREATE TABLE "Sales (2024)" (
             "id" INTEGER NOT NULL,
             "note" TEXT NOT NULL,
@@ -345,23 +367,24 @@ fn round3_csv_unquoted_seam_compressed_eof_and_high_ratio_wide_jsonl_sqlite_ddl_
         );
         INSERT INTO "Sales (2024)" ("id", "note") VALUES (42, 'forty-two');
     "#;
-    assert!(Command::new("sqlite3").arg(&db_p).arg(sql).status().unwrap().success());
-    let sx = inspect_target(&db_p, true, false).unwrap();
-    assert_eq!(sx.tables[0].name, "Sales (2024)");
-    assert_eq!(sx.tables[0].columns.len(), 2);
-    assert!(sx.tables[0].columns[0].is_primary_key);
-    assert_eq!(sx.tables[0].sample_rows[0], vec!["42", "forty-two"]);
+        assert!(Command::new("sqlite3").arg(&db_p).arg(sql).status().unwrap().success());
+        let sx = inspect_target(&db_p, true, false).unwrap();
+        assert_eq!(sx.tables[0].name, "Sales (2024)");
+        assert_eq!(sx.tables[0].columns.len(), 2);
+        assert!(sx.tables[0].columns[0].is_primary_key);
+        assert_eq!(sx.tables[0].sample_rows[0], vec!["42", "forty-two"]);
 
-    // 6. `--json -c note` filters `sample_rows` cells to ONLY the requested column!
-    let json_out = Command::new(env!("CARGO_BIN_EXE_zpeek"))
-        .env("ZPEEK_CACHE_DIR", scratch.path())
-        .args(["--no-cache", "--json", "-c", "note"])
-        .arg(&db_p)
-        .output()
-        .unwrap();
-    assert!(json_out.status.success());
-    let stdout = String::from_utf8(json_out.stdout).unwrap();
-    assert!(stdout.contains("\"sample_rows\":[[\"forty-two\"]]"), "got: {stdout}");
+        // 6. `--json -c note` filters `sample_rows` cells to ONLY the requested column!
+        let json_out = Command::new(env!("CARGO_BIN_EXE_zpeek"))
+            .env("ZPEEK_CACHE_DIR", scratch.path())
+            .args(["--no-cache", "--json", "-c", "note"])
+            .arg(&db_p)
+            .output()
+            .unwrap();
+        assert!(json_out.status.success());
+        let stdout = String::from_utf8(json_out.stdout).unwrap();
+        assert!(stdout.contains("\"sample_rows\":[[\"forty-two\"]]"), "got: {stdout}");
+    }
 
     // 7. 1-byte UTF-8 seam across 4-byte emoji has zero false INVALID_UTF8!
     let emoji = "🔥\n".as_bytes();
@@ -418,6 +441,9 @@ fn round4_compressed_blank_lines_and_700k_jsonl_sqlite_bfs_estimate_and_pk_desc(
     assert!(jx.tables[0].row_count_exact);
 
     // 3. Large SQLite table (`page_size = 1024`, `110,000` rows > `4,096` pages) BFS row estimate is within 5% of `110,000`!
+    if !has_ref_tool("sqlite3", &["--version"]) {
+        return;
+    }
     let big_db = scratch.path().join("bfs_110k.sqlite");
     let big_sql = "
         PRAGMA page_size = 1024;
@@ -450,31 +476,35 @@ fn round5_sqlite_wide_schema_hazard_parquet_mixed_wide_rss_and_64_agent_swarm() 
     let scratch = TestScratchDir::new("r5-swarm");
 
     // 1. Opus #4: SQLite DB exceeding 4,096 total columns across tables MUST emit `WIDE_SCHEMA` warning!
-    let wide_db = scratch.path().join("wide_5000_cols.sqlite");
-    let mut ddl_script = String::with_capacity(90_000);
-    ddl_script.push_str("BEGIN;\n");
-    for t in 0..6 {
-        ddl_script.push_str(&format!("CREATE TABLE t{t} (id INTEGER PRIMARY KEY"));
-        for c in 0..900 {
-            ddl_script.push_str(&format!(", c{c} INT"));
+    if has_ref_tool("sqlite3", &["--version"]) {
+        let wide_db = scratch.path().join("wide_5000_cols.sqlite");
+        let mut ddl_script = String::with_capacity(90_000);
+        ddl_script.push_str("BEGIN;\n");
+        for t in 0..6 {
+            ddl_script.push_str(&format!("CREATE TABLE t{t} (id INTEGER PRIMARY KEY"));
+            for c in 0..900 {
+                ddl_script.push_str(&format!(", c{c} INT"));
+            }
+            ddl_script.push_str(");\n");
         }
-        ddl_script.push_str(");\n");
+        ddl_script.push_str("COMMIT;\n");
+        assert!(Command::new("sqlite3").arg(&wide_db).arg(&ddl_script).status().unwrap().success());
+        let wx = inspect_target(&wide_db, false, false).unwrap();
+        assert!(
+            wx.hazards.iter().any(|h| h.code == "WIDE_SCHEMA"),
+            "expected WIDE_SCHEMA hazard when SQLite DB exceeds 4,096 total columns, got {:?}",
+            wx.hazards
+        );
     }
-    ddl_script.push_str("COMMIT;\n");
-    assert!(Command::new("sqlite3").arg(&wide_db).arg(&ddl_script).status().unwrap().success());
-    let wx = inspect_target(&wide_db, false, false).unwrap();
-    assert!(
-        wx.hazards.iter().any(|h| h.code == "WIDE_SCHEMA"),
-        "expected WIDE_SCHEMA hazard when SQLite DB exceeds 4,096 total columns, got {:?}",
-        wx.hazards
-    );
 
     // 2. Neon #1: Directory mixing a 1-column shard0 (`00.parquet`) with 8 wide shards (`01..08.parquet`, 1,500 cols each)
     // stays strictly `< 12 MiB` Peak RSS!
-    let mix_dir = scratch.path().join("mixed_wide_dir");
-    fs::create_dir_all(&mix_dir).unwrap();
-    let py = format!(
-        r#"
+    let bin = env!("CARGO_BIN_EXE_zpeek");
+    let swarm_target = if has_ref_tool("python3", &["-c", "import pyarrow"]) {
+        let mix_dir = scratch.path().join("mixed_wide_dir");
+        fs::create_dir_all(&mix_dir).unwrap();
+        let py = format!(
+            r#"
 import pyarrow as pa, pyarrow.parquet as pq, os
 d = {d:?}
 pq.write_table(pa.table({{"c0": [1, 2]}}), os.path.join(d, "00.parquet"))
@@ -483,23 +513,28 @@ wt = pa.table(cols)
 for s in range(1, 9):
     pq.write_table(wt, os.path.join(d, f"{{s:02d}}.parquet"))
 "#,
-        d = mix_dir.to_str().unwrap()
-    );
-    assert!(Command::new("python3").args(["-c", &py]).status().unwrap().success());
+            d = mix_dir.to_str().unwrap()
+        );
+        assert!(Command::new("python3").args(["-c", &py]).status().unwrap().success());
 
-    let bin = env!("CARGO_BIN_EXE_zpeek");
-    let mix_out = Command::new(bin)
-        .args(["--json", mix_dir.to_str().unwrap()])
-        .env("ZPEEK_CACHE_DIR", scratch.path().join("mix-cache"))
-        .output()
-        .unwrap();
-    assert!(mix_out.status.success());
-    let mix_json = String::from_utf8(mix_out.stdout).unwrap();
-    assert!(mix_json.contains("\"SCHEMA_DRIFT\""));
+        let mix_out = Command::new(bin)
+            .args(["--json", mix_dir.to_str().unwrap()])
+            .env("ZPEEK_CACHE_DIR", scratch.path().join("mix-cache"))
+            .output()
+            .unwrap();
+        assert!(mix_out.status.success());
+        let mix_json = String::from_utf8(mix_out.stdout).unwrap();
+        assert!(mix_json.contains("\"SCHEMA_DRIFT\""));
+        mix_dir.join("00.parquet")
+    } else {
+        let csv_p = scratch.path().join("swarm.csv");
+        fs::write(&csv_p, b"c0\n1\n2\n").unwrap();
+        csv_p
+    };
 
     // 3. Massive 64-agent concurrent swarm hammering a COLD shared cache + telemetry dir simultaneously!
     let swarm_cache = scratch.path().join("swarm-cache");
-    let swarm_pq = mix_dir.join("00.parquet");
+    let swarm_pq = swarm_target;
     std::thread::scope(|scope| {
         let mut procs = Vec::with_capacity(64);
         for _ in 0..64 {
@@ -540,6 +575,9 @@ for s in range(1, 9):
 
 #[test]
 fn round6_parquet_large_dict_zstd_lz4_oversized_stats_cache_72b_and_padded_ints() {
+    if !has_ref_tool("python3", &["-c", "import pyarrow"]) {
+        return;
+    }
     let scratch = TestScratchDir::new("round6-reg");
 
     // 1. Padded >20-char CSV integers stay `int64` (never misclassified as `float64`)!

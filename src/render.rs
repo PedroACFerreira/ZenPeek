@@ -1,12 +1,15 @@
 //! Compact TTY (`NO_COLOR`-aware), `--llm` (`~25` line prompt card), and `--json`
 //! schema v1 renderers for `ZenPeek` (`zpeek`).
 
-use std::io::{self, Write};
+use std::{
+    fmt::Write as _,
+    io::{self, Write},
+};
 
 use crate::{
     diff::DatasetDiffReport,
     sketch::{ColumnXray, DatasetXray, TableXray},
-    sys::{clamp_cell_str, json_quote, sanitize_tty_str},
+    sys::{JsonBuf, clamp_cell_str, sanitize_tty_str},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,11 +80,8 @@ fn render_xray_text(
     llm_compact: bool,
     out: &mut dyn Write,
 ) -> io::Result<()> {
-    let bold = if color { "\x1b[1m" } else { "" };
-    let dim = if color { "\x1b[2m" } else { "" };
-    let red = if color { "\x1b[31m" } else { "" };
-    let yel = if color { "\x1b[33m" } else { "" };
-    let reset = if color { "\x1b[0m" } else { "" };
+    let [bold, dim, red, yel, reset] =
+        if color { ["\x1b[1m", "\x1b[2m", "\x1b[31m", "\x1b[33m", "\x1b[0m"] } else { [""; 5] };
 
     let uncomp_s =
         x.uncompressed_bytes.map(|u| format!(" -> {} uncomp", human_bytes(u))).unwrap_or_default();
@@ -125,27 +125,19 @@ fn render_xray_text(
     }
 
     let max_cols_shown = if llm_compact { 24usize } else { 48usize };
-
     for tbl in &x.tables {
-        if let Some(ref tf) = rf.table_filter
-            && !tbl.name.eq_ignore_ascii_case(tf)
-        {
-            continue;
+        if rf.table_filter.as_ref().is_none_or(|tf| tbl.name.eq_ignore_ascii_case(tf)) {
+            render_one_table(tbl, rf, max_cols_shown, [bold, dim, reset], llm_compact, out)?;
         }
-        render_one_table(tbl, rf, max_cols_shown, bold, dim, reset, llm_compact, out)?;
     }
-
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_one_table(
     tbl: &TableXray,
     rf: &RenderFilter,
     max_cols_shown: usize,
-    bold: &str,
-    dim: &str,
-    reset: &str,
+    [bold, dim, reset]: [&str; 3],
     llm_compact: bool,
     out: &mut dyn Write,
 ) -> io::Result<()> {
@@ -165,7 +157,7 @@ fn render_one_table(
         tbl.columns.len(),
     )?;
 
-    if !tbl.indexes_or_fks.is_empty() && !llm_compact {
+    if !llm_compact {
         for ix in tbl.indexes_or_fks.iter().take(4) {
             writeln!(out, "  {dim}meta: {}{reset}", sanitize_tty_str(ix, true))?;
         }
@@ -200,14 +192,9 @@ fn render_one_table(
 
         writeln!(
             out,
-            "  - {:<24} {:<16}{}{}{}{}{}",
+            "  - {:<24} {:<16}{pk}{codec_s}{null_s}{dist_s}{range_s}",
             clamp_cell_str(&c.name, 24),
             clamp_cell_str(&c.data_type, 16),
-            pk,
-            codec_s,
-            null_s,
-            dist_s,
-            range_s,
         )?;
     }
 
@@ -219,12 +206,11 @@ fn render_one_table(
         )?;
     }
 
-    let sample_take = rf.sample_limit;
-    if sample_take > 0 && !tbl.sample_rows.is_empty() {
+    if rf.sample_limit > 0 && !tbl.sample_rows.is_empty() {
         let kept_indices: Vec<usize> = matching_cols.iter().take(10).map(|(i, _)| *i).collect();
-        writeln!(out, "  {dim}samples ({}):{reset}", tbl.sample_rows.len().min(sample_take))?;
-        for (ri, srow) in tbl.sample_rows.iter().take(sample_take).enumerate() {
-            let mut pairs = Vec::with_capacity(kept_indices.len());
+        writeln!(out, "  {dim}samples ({}):{reset}", tbl.sample_rows.len().min(rf.sample_limit))?;
+        for (ri, srow) in tbl.sample_rows.iter().take(rf.sample_limit).enumerate() {
+            let mut pairs = Vec::with_capacity(kept_indices.len() + 1);
             for &ci in &kept_indices {
                 if let (Some(col), Some(val)) = (tbl.columns.get(ci), srow.get(ci)) {
                     pairs.push(format!(
@@ -240,142 +226,78 @@ fn render_one_table(
             writeln!(out, "    [{ri}] {}", pairs.join(", "))?;
         }
     }
-
     Ok(())
 }
 
 fn render_xray_json(x: &DatasetXray, rf: &RenderFilter, out: &mut dyn Write) -> io::Result<()> {
-    let mut s = String::with_capacity(4096);
-    s.push_str("{\"schema_version\":1,\"tool\":\"zpeek\",\"source\":");
-    s.push_str(&json_quote(&x.source_label));
-    s.push_str(",\"format\":");
-    s.push_str(&json_quote(&x.format));
-    s.push_str(&format!(
-        ",\"file_bytes\":{},\"shard_count\":{},\"scan_mode\":{},\"cache_status\":{}",
-        x.file_bytes,
-        x.shard_count,
-        json_quote(&x.scan_mode),
-        json_quote(&x.cache_status),
-    ));
-    match x.uncompressed_bytes {
-        Some(u) => s.push_str(&format!(",\"uncompressed_bytes\":{u}")),
-        None => s.push_str(",\"uncompressed_bytes\":null"),
-    }
-    match &x.created_by {
-        Some(cb) => s.push_str(&format!(",\"created_by\":{}", json_quote(cb))),
-        None => s.push_str(",\"created_by\":null"),
-    }
-    s.push_str(",\"partition_keys\":[");
-    for (i, pk) in x.partition_keys.iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
-        s.push_str(&json_quote(pk));
-    }
-    s.push_str("],\"hazards\":[");
-    for (i, h) in x.hazards.iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
-        s.push_str(&format!(
-            "{{\"code\":{},\"severity\":{},\"location\":{},\"message\":{}}}",
-            json_quote(h.code),
-            json_quote(h.severity),
-            json_quote(&h.location),
-            json_quote(&h.message),
-        ));
-    }
-    s.push_str("],\"tables\":[");
+    let mut jb = JsonBuf::with_capacity(4096);
+    jb.raw("{\"schema_version\":1,\"tool\":\"zpeek\"")
+        .kv_str(",", "source", &x.source_label)
+        .kv_str(",", "format", &x.format)
+        .kv_u64(",", "file_bytes", x.file_bytes)
+        .kv_u64(",", "shard_count", x.shard_count as u64)
+        .kv_str(",", "scan_mode", &x.scan_mode)
+        .kv_str(",", "cache_status", &x.cache_status)
+        .kv_opt_u64(",", "uncompressed_bytes", x.uncompressed_bytes)
+        .kv_opt_str(",", "created_by", x.created_by.as_deref())
+        .raw(",\"partition_keys\":[")
+        .arr(&x.partition_keys, |jb, pk| {
+            jb.str(pk);
+        })
+        .raw("],\"hazards\":[")
+        .arr(&x.hazards, |jb, h| {
+            jb.kv_str("{", "code", h.code)
+                .kv_str(",", "severity", h.severity)
+                .kv_str(",", "location", &h.location)
+                .kv_str(",", "message", &h.message)
+                .ch('}');
+        })
+        .raw("],\"tables\":[");
     if !rf.hazards_only {
-        let mut first_tbl = true;
-        for t in &x.tables {
-            if let Some(ref tf) = rf.table_filter
-                && !t.name.eq_ignore_ascii_case(tf)
-            {
-                continue;
-            }
-            if !first_tbl {
-                s.push(',');
-            }
-            first_tbl = false;
-            s.push_str(&format!(
-                "{{\"name\":{},\"kind\":{},\"row_count_exact\":{}",
-                json_quote(&t.name),
-                json_quote(&t.kind),
-                t.row_count_exact,
-            ));
-            match t.row_count {
-                Some(r) => s.push_str(&format!(",\"row_count\":{r}")),
-                None => s.push_str(",\"row_count\":null"),
-            }
-            s.push_str(",\"columns\":[");
-            let mut kept_col_indices = Vec::new();
-            let mut first_col = true;
-            for (ci, c) in t.columns.iter().enumerate() {
-                if !col_matches(&c.name, &rf.col_filters) {
-                    continue;
-                }
-                kept_col_indices.push(ci);
-                if !first_col {
-                    s.push(',');
-                }
-                first_col = false;
-                s.push_str(&format!(
-                    "{{\"name\":{},\"type\":{},\"nullable\":{},\"primary_key\":{}",
-                    json_quote(&c.name),
-                    json_quote(&c.data_type),
-                    c.nullable,
-                    c.is_primary_key,
-                ));
-                match &c.codec {
-                    Some(cd) => s.push_str(&format!(",\"codec\":{}", json_quote(cd))),
-                    None => s.push_str(",\"codec\":null"),
-                }
-                match c.null_count {
-                    Some(nc) => s.push_str(&format!(",\"null_count\":{nc}")),
-                    None => s.push_str(",\"null_count\":null"),
-                }
-                match c.null_pct {
-                    Some(np) if np.is_finite() => s.push_str(&format!(",\"null_pct\":{np:.2}")),
-                    _ => s.push_str(",\"null_pct\":null"),
-                }
-                match c.approx_distinct {
-                    Some(ad) => s.push_str(&format!(",\"approx_distinct\":{ad}")),
-                    None => s.push_str(",\"approx_distinct\":null"),
-                }
-                match &c.min_val {
-                    Some(mn) => s.push_str(&format!(",\"min\":{}", json_quote(mn))),
-                    None => s.push_str(",\"min\":null"),
-                }
-                match &c.max_val {
-                    Some(mx) => s.push_str(&format!(",\"max\":{}", json_quote(mx))),
-                    None => s.push_str(",\"max\":null"),
-                }
-                s.push('}');
-            }
-            s.push_str("],\"sample_rows\":[");
-            for (ri, sr) in t.sample_rows.iter().take(rf.sample_limit).enumerate() {
-                if ri > 0 {
-                    s.push(',');
-                }
-                s.push('[');
-                let mut first_cell = true;
-                for &ci in &kept_col_indices {
-                    if let Some(cell) = sr.get(ci) {
-                        if !first_cell {
-                            s.push(',');
-                        }
-                        first_cell = false;
-                        s.push_str(&json_quote(cell));
+        let tbls = x
+            .tables
+            .iter()
+            .filter(|t| rf.table_filter.as_ref().is_none_or(|tf| t.name.eq_ignore_ascii_case(tf)));
+        jb.arr(tbls, |jb, t| {
+            jb.kv_str("{", "name", &t.name)
+                .kv_str(",", "kind", &t.kind)
+                .kv_bool(",", "row_count_exact", t.row_count_exact)
+                .kv_opt_u64(",", "row_count", t.row_count)
+                .raw(",\"columns\":[");
+            let mut kept = Vec::new();
+            jb.arr(
+                t.columns.iter().enumerate().filter(|(_, c)| col_matches(&c.name, &rf.col_filters)),
+                |jb, (ci, c)| {
+                    kept.push(ci);
+                    jb.kv_str("{", "name", &c.name)
+                        .kv_str(",", "type", &c.data_type)
+                        .kv_bool(",", "nullable", c.nullable)
+                        .kv_bool(",", "primary_key", c.is_primary_key)
+                        .kv_opt_str(",", "codec", c.codec.as_deref())
+                        .kv_opt_u64(",", "null_count", c.null_count);
+                    match c.null_pct.filter(|np| np.is_finite()) {
+                        Some(np) => drop(write!(jb.0, ",\"null_pct\":{np:.2}")),
+                        None => drop(jb.raw(",\"null_pct\":null")),
                     }
-                }
-                s.push(']');
-            }
-            s.push_str("]}");
-        }
+                    jb.kv_opt_u64(",", "approx_distinct", c.approx_distinct)
+                        .kv_opt_str(",", "min", c.min_val.as_deref())
+                        .kv_opt_str(",", "max", c.max_val.as_deref())
+                        .ch('}');
+                },
+            );
+            jb.raw("],\"sample_rows\":[")
+                .arr(t.sample_rows.iter().take(rf.sample_limit), |jb, sr| {
+                    jb.ch('[')
+                        .arr(kept.iter().filter_map(|&ci| sr.get(ci)), |jb, cell| {
+                            jb.str(cell);
+                        })
+                        .ch(']');
+                })
+                .raw("]}");
+        });
     }
-    s.push_str("]}\n");
-    out.write_all(s.as_bytes())
+    jb.raw("]}\n");
+    out.write_all(jb.0.as_bytes())
 }
 
 pub fn render_diff(
@@ -384,49 +306,35 @@ pub fn render_diff(
     out: &mut dyn Write,
 ) -> io::Result<()> {
     if mode == OutputMode::Json {
-        let mut s = String::from("{\"schema_version\":1,\"mode\":\"diff\",\"left\":");
-        s.push_str(&json_quote(&rep.left_label));
-        s.push_str(",\"right\":");
-        s.push_str(&json_quote(&rep.right_label));
-        s.push_str(&format!(",\"unchanged_columns\":{}", rep.unchanged_columns));
-        match rep.left_rows {
-            Some(r) => s.push_str(&format!(",\"left_rows\":{r}")),
-            None => s.push_str(",\"left_rows\":null"),
-        }
-        match rep.right_rows {
-            Some(r) => s.push_str(&format!(",\"right_rows\":{r}")),
-            None => s.push_str(",\"right_rows\":null"),
-        }
-        s.push_str(",\"deltas\":[");
-        for (i, d) in rep.deltas.iter().enumerate() {
-            if i > 0 {
-                s.push(',');
-            }
-            s.push_str(&format!(
-                "{{\"kind\":{},\"target\":{},\"detail\":{}}}",
-                json_quote(d.kind),
-                json_quote(&d.target),
-                json_quote(&d.detail),
-            ));
-        }
-        s.push_str("]}\n");
-        return out.write_all(s.as_bytes());
+        let mut jb = JsonBuf::with_capacity(512);
+        jb.raw("{\"schema_version\":1,\"mode\":\"diff\"")
+            .kv_str(",", "left", &rep.left_label)
+            .kv_str(",", "right", &rep.right_label)
+            .kv_u64(",", "unchanged_columns", rep.unchanged_columns as u64)
+            .kv_opt_u64(",", "left_rows", rep.left_rows)
+            .kv_opt_u64(",", "right_rows", rep.right_rows)
+            .raw(",\"deltas\":[")
+            .arr(&rep.deltas, |jb, d| {
+                jb.kv_str("{", "kind", d.kind)
+                    .kv_str(",", "target", &d.target)
+                    .kv_str(",", "detail", &d.detail)
+                    .ch('}');
+            })
+            .raw("]}\n");
+        return out.write_all(jb.0.as_bytes());
     }
 
     let left_rows_lbl = rep.left_rows.map_or_else(|| "?".to_string(), |r| r.to_string());
     let right_rows_lbl = rep.right_rows.map_or_else(|| "?".to_string(), |r| r.to_string());
     writeln!(
         out,
-        "zpeek diff: {} ({} rows) -> {} ({} rows)  [{} unchanged cols]",
+        "zpeek diff: {} ({left_rows_lbl} rows) -> {} ({right_rows_lbl} rows)  [{} unchanged cols]",
         sanitize_tty_str(&rep.left_label, true),
-        left_rows_lbl,
         sanitize_tty_str(&rep.right_label, true),
-        right_rows_lbl,
         rep.unchanged_columns,
     )?;
     if rep.deltas.is_empty() {
-        writeln!(out, "  no schema, null-rate, or hazard deltas detected.")?;
-        return Ok(());
+        return writeln!(out, "  no schema, null-rate, or hazard deltas detected.");
     }
     for d in &rep.deltas {
         writeln!(

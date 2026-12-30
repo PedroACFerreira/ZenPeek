@@ -45,6 +45,9 @@ jobs:
           unzip -q "$RUNNER_TEMP/duckdb.zip" -d "$RUNNER_TEMP/venv/bin"
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - name: Check links, lints, and tests
+        env:
+          TMPDIR: ${{ runner.temp }}
+          ZPEEK_REQUIRE_REF_TOOLS: "1"
         run: |
           ./scripts/set-repo-url.sh --check
           cmp skills/zenpeek/SKILL.md .agents/skills/zenpeek/SKILL.md
@@ -63,21 +66,43 @@ jobs:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-musl
             archive: tar.gz
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
-            archive: tar.gz
+            musl: true
+            cross: true
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
-          - os: macos-26-intel
+            musl: false
+            cross: false
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            archive: tar.gz
+            musl: true
+            cross: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+            musl: false
+            cross: false
+          - os: macos-15
             target: aarch64-apple-darwin
             archive: tar.gz
+            musl: false
+            cross: false
           - os: macos-26-intel
             target: x86_64-apple-darwin
             archive: tar.gz
+            musl: false
+            cross: false
           - os: windows-2022
             target: x86_64-pc-windows-msvc
             archive: zip
+            musl: false
+            cross: false
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            archive: zip
+            musl: false
+            cross: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -86,14 +111,25 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install musl toolchain (Linux static targets)
+        if: matrix.musl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
       - name: Build
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: cargo build --locked --release --target ${{ matrix.target }}
+      - name: Run tests (native host runners)
+        if: ${{ !matrix.cross }}
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: cargo test --locked --release --target ${{ matrix.target }}
       - name: Check the binary and package it
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          ZPEEK_NO_AUTO_UPDATE: "1"
         run: |
           set -euo pipefail
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
@@ -137,9 +173,13 @@ jobs:
           fi
 
           if [ "$RUNNER_OS" = "Windows" ]; then
-            7z a "$stage.zip" "$stage"
+            if command -v 7z >/dev/null 2>&1; then
+              7z a "$stage.zip" "$stage"
+            else
+              powershell.exe -NoProfile -Command "Compress-Archive -Path '$stage' -DestinationPath '$stage.zip' -Force"
+            fi
           else
-            tar czf "$stage.tar.gz" "$stage"
+            COPYFILE_DISABLE=1 tar czf "$stage.tar.gz" "$stage"
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -170,11 +210,12 @@ jobs:
           cd artifacts
           shopt -s nullglob
           files=(zenpeek-*.tar.gz zenpeek-*.zip)
-          if [ "${#files[@]}" -ne 6 ]; then
-            echo "error: expected 6 archives, found ${#files[@]}" >&2
+          if [ "${#files[@]}" -ne 8 ]; then
+            echo "error: expected 8 archives, found ${#files[@]}" >&2
             exit 1
           fi
           sha256sum "${files[@]}" > SHA256SUMS
+          sha256sum -c SHA256SUMS
           cat SHA256SUMS
           cd ..
           awk -v want="$GITHUB_REF_NAME" '

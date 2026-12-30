@@ -2,8 +2,19 @@ use std::process::Command;
 
 use zenpeek::{inspect_target, sys::TestScratchDir};
 
+fn has_ref_tool(bin: &str, args: &[&str]) -> bool {
+    let ok = Command::new(bin).args(args).output().is_ok_and(|o| o.status.success());
+    if !ok && std::env::var_os("ZPEEK_REQUIRE_REF_TOOLS").is_some_and(|v| v == "1") {
+        panic!("{bin} is required when ZPEEK_REQUIRE_REF_TOOLS=1");
+    }
+    ok
+}
+
 #[test]
 fn sqlite_and_live_wal_match_sqlite3_with_zero_lock_or_shm_side_effects() {
+    if !has_ref_tool("sqlite3", &["--version"]) {
+        return;
+    }
     let scratch = TestScratchDir::new("sqlite-wal");
     let db_path = scratch.path().join("prod.sqlite");
 
@@ -52,6 +63,9 @@ fn sqlite_and_live_wal_match_sqlite3_with_zero_lock_or_shm_side_effects() {
     assert!(xr.tables.iter().any(|t| t.name == "active_orders" && t.kind == "view"));
 
     // 2. Enable WAL mode and leave uncheckpointed committed frames in `.sqlite-wal`!
+    if !has_ref_tool("python3", &["-c", "import sqlite3"]) {
+        return;
+    }
     let wal_db = scratch.path().join("live_wal.sqlite");
     let py_wal = format!(
         r#"

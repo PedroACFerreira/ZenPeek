@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 # ZenPeek (zpeek) installer for Linux and macOS. Works with Bash 3.2+ and never writes to /tmp.
+if [ -z "${BASH_VERSION:-}" ]; then
+  echo "error: install.sh requires bash (run: curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenPeek/main/scripts/install.sh | bash)" >&2
+  exit 1
+fi
 set -euo pipefail
 
 REPO_SLUG="PedroACFerreira/ZenPeek"
@@ -11,28 +15,27 @@ die() { echo "error: $*" >&2; exit 1; }
 usage_error() { echo "error: $* (try --help)" >&2; exit 2; }
 
 usage() {
-  cat <<'EOF'
-ZenPeek (zpeek) installer
-
-Usage:
-  curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenPeek/main/scripts/install.sh | bash
-  ./scripts/install.sh [OPTIONS]
-
-Options:
-  --prefix <DIR>   Folder for the zpeek binary (default: ~/.local/bin)
-  --uninstall      Remove zpeek and the agent skill files it added
-  --dry-run        Print what would happen without changing anything
-  -h, --help       Show this help
-
-On Linux (x86_64, aarch64) this downloads the static musl release. On macOS it downloads
-the native release. Every download is checked against SHA256SUMS. If no release is
-available for this machine, zpeek is built from source with cargo.
-
-Environment:
-  ZPEEK_INSTALL_DIR=<DIR>       Same as --prefix
-  ZPEEK_VERSION=<X.Y.Z>         Install a specific release instead of the latest
-  ZPEEK_BUILD_FROM_SOURCE=1     Skip the download and build with cargo
-EOF
+  printf '%s\n' \
+    'ZenPeek (zpeek) installer' \
+    '' \
+    'Usage:' \
+    '  curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenPeek/main/scripts/install.sh | bash' \
+    '  ./scripts/install.sh [OPTIONS]' \
+    '' \
+    'Options:' \
+    '  --prefix <DIR>   Folder for the zpeek binary (default: ~/.local/bin)' \
+    '  --uninstall      Remove zpeek and the agent skill files it added' \
+    '  --dry-run        Print what would happen without changing anything' \
+    '  -h, --help       Show this help' \
+    '' \
+    'On Linux (x86_64, aarch64) this downloads the static musl release. On macOS it downloads' \
+    'the native release. Every download is checked against SHA256SUMS. If no release is' \
+    'available for this machine, zpeek is built from source with cargo.' \
+    '' \
+    'Environment:' \
+    '  ZPEEK_INSTALL_DIR=<DIR>       Same as --prefix' \
+    '  ZPEEK_VERSION=<X.Y.Z>         Install a specific release instead of the latest' \
+    '  ZPEEK_BUILD_FROM_SOURCE=1     Skip the download and build with cargo'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -92,7 +95,7 @@ fi
 DEST="$PREFIX/zpeek"
 
 is_zpeek_binary() {
-  [[ -f "$1" ]] && LC_ALL=C grep -Fq 'zero-scan X-ray for Parquet' "$1" 2>/dev/null
+  [[ -f "$1" ]] && (LC_ALL=C tr '\000' '\n' < "$1" 2>/dev/null || true) | LC_ALL=C awk 'index($0, "zero-scan X-ray for Parquet") { f=1; exit } END { exit !f }'
 }
 
 if [[ "$DO_UNINSTALL" -eq 1 ]]; then
@@ -106,7 +109,7 @@ if [[ "$DO_UNINSTALL" -eq 1 ]]; then
     echo "[dry-run] rm -f $DEST"
     exit 0
   fi
-  "$DEST" --unwire-agents || echo "note: could not remove agent skill files" >&2
+  ZPEEK_NO_AUTO_UPDATE=1 "$DEST" --unwire-agents || echo "note: could not remove agent skill files" >&2
   rm -f "$DEST"
   echo "Removed $DEST. The cache in ${ZPEEK_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/zpeek} was kept and is safe to delete."
   exit 0
@@ -127,9 +130,14 @@ fi
 release_targets() {
   case "$(uname -s)/$(uname -m)" in
     Linux/x86_64|Linux/amd64)   echo "x86_64-unknown-linux-musl x86_64-unknown-linux-gnu" ;;
-    Linux/aarch64|Linux/arm64)  echo "aarch64-unknown-linux-musl" ;;
+    Linux/aarch64|Linux/arm64)  echo "aarch64-unknown-linux-musl aarch64-unknown-linux-gnu" ;;
     Darwin/arm64)               echo "aarch64-apple-darwin" ;;
-    Darwin/x86_64)              echo "x86_64-apple-darwin" ;;
+    Darwin/x86_64)
+      if [[ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" == "1" ]]; then
+        echo "aarch64-apple-darwin x86_64-apple-darwin"
+      else
+        echo "x86_64-apple-darwin"
+      fi ;;
   esac
 }
 
@@ -146,9 +154,13 @@ fi
 TARGETS="$(release_targets)"
 RELEASE_URL="https://github.com/$REPO_SLUG/releases/latest/download"
 [[ -z "$VERSION" ]] || RELEASE_URL="https://github.com/$REPO_SLUG/releases/download/v$VERSION"
+USE_BESIDE=0
+if [[ -n "$HERE" && -z "${ZPEEK_VERSION:-}" && "${ZPEEK_BUILD_FROM_SOURCE:-0}" != "1" ]] && is_zpeek_binary "$HERE/zpeek"; then
+  USE_BESIDE=1
+fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
-  if [[ -n "$HERE" && -f "$HERE/zpeek" ]]; then
+  if [[ "$USE_BESIDE" -eq 1 ]]; then
     echo "[dry-run] use the zpeek binary next to this script: $HERE/zpeek"
   elif [[ -n "$TARGETS" && "${ZPEEK_BUILD_FROM_SOURCE:-0}" != "1" ]]; then
     echo "[dry-run] download $RELEASE_URL (target ${TARGETS%% *}) into $SCRATCH"
@@ -176,9 +188,13 @@ WORK="$(mktemp -d "$SCRATCH/zpeek-install.XXXXXX")"
 
 download() {
   if command -v curl >/dev/null 2>&1; then
-    curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 15 --max-time 180 "$1" -o "$2" 2>/dev/null
+    curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 15 --max-time 180 -o "$2" -- "$1" 2>/dev/null
   elif command -v wget >/dev/null 2>&1; then
-    wget -q -T 30 -O "$2" "$1" 2>/dev/null
+    if (wget --help 2>&1 || true) | LC_ALL=C awk 'index($0, "--https-only") { f=1 } END { exit !f }'; then
+      wget -q --https-only -T 30 -O "$2" -- "$1" 2>/dev/null
+    else
+      wget -q -T 30 -O "$2" -- "$1" 2>/dev/null
+    fi
   else
     return 1
   fi
@@ -211,13 +227,19 @@ fetch_release() {
     got="$(sha256_of "$WORK/$name")" || die "need sha256sum, shasum, or openssl to verify the download"
     [[ ${#want} -eq 64 && "$got" == "$want" ]] || die "checksum mismatch for $name, nothing was installed"
     echo "Checksum verified."
-    entries="$(tar -tzf "$WORK/$name")" || die "$name is not a valid archive"
-    if grep -Eq '^/|(^|/)\.\.(/|$)' <<<"$entries"; then die "$name contains an unsafe path"; fi
+    LC_ALL=C TAR_OPTIONS= tar -tvzf "$WORK/$name" | LC_ALL=C awk 'NF && !/^[-d]/{bad=1;exit} END{exit bad}' \
+      || die "$name contains links or special files"
+    entries="$(LC_ALL=C TAR_OPTIONS= tar -tzf "$WORK/$name")" || die "$name is not a valid archive"
+    [[ -n "$entries" ]] || die "$name is empty"
+    printf '%s\n' "$entries" | LC_ALL=C awk '/^[\/\\ ]|:|(^|[\/\\])[ \t]*\.\.[ \t]*([\/\\]|$)/{bad=1;exit} END{exit bad}' \
+      || die "$name contains an unsafe path"
     out="$WORK/$target"
     mkdir "$out"
-    tar -xzf "$WORK/$name" -C "$out"
+    LC_ALL=C TAR_OPTIONS= tar --no-same-owner --no-same-permissions -xzf "$WORK/$name" -C "$out" 2>/dev/null \
+      || LC_ALL=C TAR_OPTIONS= tar -o -xzf "$WORK/$name" -C "$out" \
+      || die "could not unpack $name"
     BIN="$out/${name%.tar.gz}/zpeek"
-    if [[ -f "$BIN" && ! -L "$BIN" ]] && chmod 0755 "$BIN" && "$BIN" --version >/dev/null 2>&1; then
+    if [[ -f "$BIN" && ! -L "$BIN" ]] && chmod 0755 "$BIN" && ZPEEK_NO_AUTO_UPDATE=1 "$BIN" --version >/dev/null 2>&1; then
       return 0
     fi
     BIN=""
@@ -244,7 +266,7 @@ build_from_source() {
   [[ -n "$BIN" ]] || die "the build did not produce a zpeek binary"
 }
 
-if [[ -n "$HERE" && -f "$HERE/zpeek" ]]; then
+if [[ "$USE_BESIDE" -eq 1 ]]; then
   BIN="$HERE/zpeek"
 elif [[ "${ZPEEK_BUILD_FROM_SOURCE:-0}" == "1" ]]; then
   build_from_source
@@ -257,7 +279,7 @@ mkdir -p "$PREFIX"
 STAGED="$(mktemp "$PREFIX/.zpeek.new.XXXXXX")"
 cp "$BIN" "$STAGED"
 chmod 0755 "$STAGED"
-INSTALLED="$("$STAGED" --version)" || die "the new binary does not run on this machine"
+INSTALLED="$(ZPEEK_NO_AUTO_UPDATE=1 "$STAGED" --version)" || die "the new binary does not run on this machine"
 mv -f "$STAGED" "$DEST"
 STAGED=""
 

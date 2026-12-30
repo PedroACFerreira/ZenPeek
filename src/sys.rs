@@ -1,8 +1,6 @@
 //! Cross-platform SIGBUS-proof positional I/O, `0700`/`0600` private cache primitives,
 //! umbrella directory guards, terminal control-byte sanitization, and isolated scratch helpers.
 
-#[cfg_attr(windows, allow(unused_imports))]
-use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 #[cfg(windows)]
@@ -17,7 +15,7 @@ use std::{
         OnceLock,
         atomic::{AtomicU32, Ordering},
     },
-    time::UNIX_EPOCH,
+    time::{Duration, UNIX_EPOCH},
 };
 
 static TEMP_SEQ: AtomicU32 = AtomicU32::new(1);
@@ -25,79 +23,41 @@ static PROC_NONCE: OnceLock<u64> = OnceLock::new();
 
 pub fn proc_nonce() -> u64 {
     *PROC_NONCE.get_or_init(|| {
-        #[cfg_attr(not(any(unix, windows)), allow(unused_mut))]
         let mut raw = [0u8; 8];
-        #[cfg(unix)]
-        if let Ok(mut u) = File::open("/dev/urandom") {
-            let _ = u.read_exact(&mut raw);
-        }
-        #[cfg(windows)]
-        {
-            #[link(name = "bcrypt")]
-            unsafe extern "system" {
-                fn BCryptGenRandom(h: *mut core::ffi::c_void, p: *mut u8, n: u32, f: u32) -> i32;
-            }
-            let _ = unsafe { BCryptGenRandom(core::ptr::null_mut(), raw.as_mut_ptr(), 8, 2) };
-        }
-        let os_rand = u64::from_ne_bytes(raw);
+        let _ = crate::auth::fill_os_random(&mut raw);
         let nanos = std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_or(0u64, |d| d.as_nanos() as u64);
+            .map_or(0, |d| d.as_nanos() as u64);
         let stack_addr = (&raw as *const [u8; 8] as usize) as u64;
         let pid = u64::from(std::process::id()).rotate_left(17);
-        let mut z = os_rand
-            ^ nanos.rotate_left(29)
-            ^ stack_addr.rotate_left(11)
-            ^ pid
-            ^ 0x9e37_79b9_7f4a_7c15;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        (z ^ (z >> 31)).max(1)
+        crate::auth::mix64(
+            u64::from_ne_bytes(raw)
+                ^ nanos.rotate_left(29)
+                ^ stack_addr.rotate_left(11)
+                ^ pid
+                ^ 0x9e37_79b9_7f4a_7c15,
+        )
+        .max(1)
     })
 }
 
 #[inline]
 pub fn should_sweep_cache(env_override_var: &str) -> bool {
-    if env::var_os(env_override_var).is_some() {
-        return true;
-    }
-    let seq = u64::from(TEMP_SEQ.fetch_add(1, Ordering::Relaxed));
-    (proc_nonce().wrapping_add(seq) & 63) == 0
+    env::var_os(env_override_var).is_some()
+        || (proc_nonce().wrapping_add(u64::from(TEMP_SEQ.fetch_add(1, Ordering::Relaxed))) & 63)
+            == 0
 }
 
-#[inline(always)]
-pub fn le_u16(b: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes(b[off..off + 2].try_into().unwrap())
+macro_rules! endian_rd {
+    ($($fn:ident($ty:ty, $m:ident, $n:literal);)+) => {$(
+        #[inline(always)]
+        pub fn $fn(b: &[u8], o: usize) -> $ty { <$ty>::$m(b[o..o + $n].try_into().unwrap()) }
+    )+};
 }
-
-#[inline(always)]
-pub fn le_u32(b: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
-}
-
-#[inline(always)]
-pub fn le_i32(b: &[u8], off: usize) -> i32 {
-    i32::from_le_bytes(b[off..off + 4].try_into().unwrap())
-}
-
-#[inline(always)]
-pub fn le_u64(b: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
-}
-
-#[inline(always)]
-pub fn le_i64(b: &[u8], off: usize) -> i64 {
-    i64::from_le_bytes(b[off..off + 8].try_into().unwrap())
-}
-
-#[inline(always)]
-pub fn be_u16(b: &[u8], off: usize) -> u16 {
-    u16::from_be_bytes(b[off..off + 2].try_into().unwrap())
-}
-
-#[inline(always)]
-pub fn be_u32(b: &[u8], off: usize) -> u32 {
-    u32::from_be_bytes(b[off..off + 4].try_into().unwrap())
+endian_rd! {
+    le_u16(u16, from_le_bytes, 2); le_u32(u32, from_le_bytes, 4); le_i32(i32, from_le_bytes, 4);
+    le_u64(u64, from_le_bytes, 8); le_i64(i64, from_le_bytes, 8);
+    be_u16(u16, from_be_bytes, 2); be_u32(u32, from_be_bytes, 4);
 }
 
 #[cfg(unix)]
@@ -112,42 +72,12 @@ pub fn is_elevated_setid() -> bool {
     {
         static ELEVATED: OnceLock<bool> = OnceLock::new();
         *ELEVATED.get_or_init(|| {
-            let ugid_diff =
-                unsafe { libc::getuid() != libc::geteuid() || libc::getgid() != libc::getegid() };
-            if ugid_diff {
+            if unsafe { libc::getuid() != libc::geteuid() || libc::getgid() != libc::getegid() } {
                 return true;
             }
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            {
-                let mut buf = [0u8; 512];
-                match File::open("/proc/self/auxv") {
-                    Ok(mut f) => {
-                        if let Ok(n) = f.read(&mut buf) {
-                            let ws = core::mem::size_of::<usize>();
-                            let pair = ws * 2;
-                            let mut off = 0usize;
-                            while off + pair <= n {
-                                let mut tb = [0u8; core::mem::size_of::<usize>()];
-                                let mut vb = [0u8; core::mem::size_of::<usize>()];
-                                tb.copy_from_slice(&buf[off..off + ws]);
-                                vb.copy_from_slice(&buf[off + ws..off + pair]);
-                                let tag = usize::from_ne_bytes(tb);
-                                let val = usize::from_ne_bytes(vb);
-                                if tag == 0 {
-                                    break;
-                                }
-                                if tag == 23 && val != 0 {
-                                    return true;
-                                }
-                                off += pair;
-                            }
-                        }
-                    }
-                    // Non-dumpable processes (e.g. Linux `setcap` file capabilities) deny reading `/proc/self/auxv`;
-                    // fail closed (`true`) while allowing `NotFound` when `/proc` is unmounted in scratch containers.
-                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return true,
-                    Err(_) => {}
-                }
+            if unsafe { libc::getauxval(libc::AT_SECURE) != 0 } {
+                return true;
             }
             false
         })
@@ -167,11 +97,34 @@ pub fn ignore_benign_signals() {
     }
 }
 
+/// Marks inherited descriptors `>= 3` `FD_CLOEXEC` before exec so detached children never hold pipes/locks.
+#[cfg(unix)]
+pub(crate) unsafe fn mark_inherited_fds_cloexec() {
+    unsafe {
+        #[cfg(target_os = "linux")]
+        if libc::syscall(libc::SYS_close_range, 3 as libc::c_uint, u32::MAX, 4 as libc::c_uint) == 0
+        {
+            return;
+        }
+        let mut rl = libc::rlimit { rlim_cur: 1024, rlim_max: 1024 };
+        let upper = if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 {
+            rl.rlim_cur.min(4096) as libc::c_int
+        } else {
+            1024
+        };
+        for fd in 3..upper {
+            let fl = libc::fcntl(fd, libc::F_GETFD);
+            if fl >= 0 && (fl & libc::FD_CLOEXEC) == 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFD, fl | libc::FD_CLOEXEC);
+            }
+        }
+    }
+}
+
 pub fn effective_worker_threads(default_cap: usize, max_needed: usize) -> usize {
     for var in ["ZPEEK_THREADS", "RAYON_NUM_THREADS"] {
-        if let Some(v) = env::var_os(var)
-            && let Some(n) = v.to_str().and_then(|s| s.parse::<usize>().ok())
-            && n >= 1
+        if let Some(n) =
+            env::var_os(var).and_then(|v| v.to_str()?.parse::<usize>().ok()).filter(|&n| n >= 1)
         {
             return n.min(16).min(max_needed.max(1));
         }
@@ -180,58 +133,42 @@ pub fn effective_worker_threads(default_cap: usize, max_needed: usize) -> usize 
         return 1;
     }
     let host_cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
-    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    #[cfg_attr(any(not(unix), target_os = "android"), allow(unused_mut))]
     let mut cap = host_cpus.min(default_cap.max(1));
 
     #[cfg(target_os = "linux")]
     {
-        let mut cbuf = [0u8; 64];
-        if let Ok(mut f) = File::open("/sys/fs/cgroup/cpu.max")
-            && let Ok(n) = f.read(&mut cbuf)
-            && let Ok(s) = core::str::from_utf8(&cbuf[..n])
-        {
+        if let Ok(s) = fs::read_to_string("/sys/fs/cgroup/cpu.max") {
             let mut it = s.split_whitespace();
-            if let (Some(q_s), Some(p_s)) = (it.next(), it.next())
-                && let (Ok(q), Ok(p)) = (q_s.parse::<u64>(), p_s.parse::<u64>())
+            if let (Some(qs), Some(ps)) = (it.next(), it.next())
+                && let (Ok(q), Ok(p)) = (qs.parse::<u64>(), ps.parse::<u64>())
                 && p > 0
             {
-                let cg_cpus = q.div_ceil(p).max(1) as usize;
-                cap = cap.min(cg_cpus);
+                cap = cap.min(q.div_ceil(p).max(1) as usize);
             }
-        } else if let (Ok(mut qf), Ok(mut pf)) = (
-            File::open("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"),
-            File::open("/sys/fs/cgroup/cpu/cpu.cfs_period_us"),
-        ) {
-            let (mut qb, mut pb) = ([0u8; 32], [0u8; 32]);
-            if let (Ok(qn), Ok(pn)) = (qf.read(&mut qb), pf.read(&mut pb))
-                && let (Ok(qs), Ok(ps)) =
-                    (core::str::from_utf8(&qb[..qn]), core::str::from_utf8(&pb[..pn]))
-                && let (Ok(q), Ok(p)) = (qs.trim().parse::<i64>(), ps.trim().parse::<i64>())
-                && q > 0
-                && p > 0
-            {
-                let cg_cpus = ((q + p - 1) / p).max(1) as usize;
-                cap = cap.min(cg_cpus);
-            }
-        }
-
-        let phys_cpus =
-            unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(host_cpus as _) as f64;
-        let mut lbuf = [0u8; 64];
-        if let Ok(mut lf) = File::open("/proc/loadavg")
-            && let Ok(n) = lf.read(&mut lbuf)
-            && let Ok(s) = core::str::from_utf8(&lbuf[..n])
-            && let Some(first) = s.split_whitespace().next()
-            && let Ok(load1) = first.parse::<f64>()
+        } else if let (Ok(qs), Ok(ps)) = (
+            fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"),
+            fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_period_us"),
+        ) && let (Ok(q), Ok(p)) = (qs.trim().parse::<i64>(), ps.trim().parse::<i64>())
+            && q > 0
+            && p > 0
         {
-            if load1 >= phys_cpus * 2.0 {
+            cap = cap.min(((q + p - 1) / p).max(1) as usize);
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    unsafe {
+        let phys = libc::sysconf(libc::_SC_NPROCESSORS_ONLN).max(host_cpus as _) as f64;
+        let mut avg = [0.0f64; 1];
+        if libc::getloadavg(avg.as_mut_ptr(), 1) == 1 {
+            if avg[0] >= phys * 2.0 {
                 cap = 1;
-            } else if load1 >= phys_cpus * 1.25 {
+            } else if avg[0] >= phys * 1.25 {
                 cap = cap.min(2);
             }
         }
     }
-
     cap.min(max_needed.max(1)).max(1)
 }
 
@@ -241,9 +178,22 @@ pub fn pread_full(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Resul
     while !buf.is_empty() {
         #[cfg(unix)]
         let res = file.read_at(buf, offset);
+        #[cfg(target_os = "wasi")]
+        let res = {
+            #[repr(C)]
+            struct Iov(*mut u8, usize);
+            #[link(wasm_import_module = "wasi_snapshot_preview1")]
+            unsafe extern "C" {
+                fn fd_pread(fd: i32, iovs: *const Iov, len: usize, off: u64, n: *mut usize) -> u16;
+            }
+            let (iov, mut n) = (Iov(buf.as_mut_ptr(), buf.len()), 0usize);
+            let rc =
+                unsafe { fd_pread(std::os::fd::AsRawFd::as_raw_fd(file), &iov, 1, offset, &mut n) };
+            if rc == 0 { Ok(n) } else { Err(io::Error::from_raw_os_error(i32::from(rc))) }
+        };
         #[cfg(windows)]
         let res = file.seek_read(buf, offset);
-        #[cfg(not(any(unix, windows)))]
+        #[cfg(not(any(unix, windows, target_os = "wasi")))]
         let res = {
             use std::io::{Seek, SeekFrom};
             let mut clone = file.try_clone()?;
@@ -263,8 +213,26 @@ pub fn pread_full(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Resul
     Ok(total)
 }
 
-/// Opens a regular file read-only without blocking on FIFOs/named pipes and without acquiring locks.
+/// Checks whether a path's final filename resolves to a legacy DOS reserved device stem.
+pub fn is_dos_reserved_name(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    let leaf = s.rsplit(['/', '\\']).next().unwrap_or(&s).trim_end_matches([' ', '.']);
+    let up = leaf.split('.').next().unwrap_or("").to_ascii_uppercase();
+    matches!(up.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || ((up.starts_with("COM") || up.starts_with("LPT"))
+            && up.len() == 4
+            && up.as_bytes()[3].is_ascii_digit()
+            && up.as_bytes()[3] != b'0')
+}
+
+/// Opens a regular file read-only without blocking on FIFOs/DOS devices and without acquiring locks.
 pub fn open_regular_ro(path: &Path) -> io::Result<(File, FileStamp)> {
+    if cfg!(windows) && is_dos_reserved_name(path) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("refusing reserved Windows device name '{}'", path.display()),
+        ));
+    }
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -285,11 +253,11 @@ pub fn reopen_for_worker(path: &Path, expected: &FileStamp) -> Option<File> {
     if !cfg!(windows) {
         return None;
     }
-    let f = File::open(path).ok()?;
-    let m = f.metadata().ok().filter(|m| m.is_file())?;
-    let got = FileStamp::from_file_and_meta(&f, &m);
-    ((expected.ino == 0 && got.ino == 0) || (got.dev == expected.dev && got.ino == expected.ino))
-        .then_some(f)
+    let (f, got) = open_regular_ro(path).ok()?;
+    let id_missing = |i: u64| i == 0 || i == u64::MAX;
+    let same_id = got.dev == expected.dev
+        && (id_missing(expected.ino) || id_missing(got.ino) || got.ino == expected.ino);
+    (same_id && got.size == expected.size && got.mtime_ns == expected.mtime_ns).then_some(f)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -299,6 +267,11 @@ pub struct FileStamp {
     pub size: u64,
     pub mtime_ns: u64,
     pub ctime_ns: u64,
+}
+
+#[cfg(not(unix))]
+fn to_epoch_ns(r: io::Result<std::time::SystemTime>, def: u64) -> u64 {
+    r.ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(def, |d| d.as_nanos() as u64)
 }
 
 impl FileStamp {
@@ -314,30 +287,25 @@ impl FileStamp {
                 .wrapping_add(meta.ctime_nsec() as u64);
             Self { dev: meta.dev(), ino: meta.ino(), size: meta.len(), mtime_ns, ctime_ns }
         }
-        #[cfg(windows)]
+        #[cfg(not(unix))]
         {
-            let (dev, ino) = win_file_id(file).unwrap_or((0, 0));
-            let mtime_ns = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_nanos() as u64);
-            let ctime_ns = meta
-                .created()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(mtime_ns, |d| d.as_nanos() as u64);
-            Self { dev, ino, size: meta.len(), mtime_ns, ctime_ns }
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = file;
-            let mtime_ns = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_nanos() as u64);
-            Self { dev: 0, ino: 0, size: meta.len(), mtime_ns, ctime_ns: mtime_ns }
+            let mtime_ns = to_epoch_ns(meta.modified(), 0);
+            #[cfg(windows)]
+            {
+                let (dev, ino) = win_file_id(file).unwrap_or((0, 0));
+                return Self {
+                    dev,
+                    ino,
+                    size: meta.len(),
+                    mtime_ns,
+                    ctime_ns: to_epoch_ns(meta.created(), mtime_ns),
+                };
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = file;
+                Self { dev: 0, ino: 0, size: meta.len(), mtime_ns, ctime_ns: mtime_ns }
+            }
         }
     }
 }
@@ -367,30 +335,65 @@ fn win_file_id(file: &File) -> Option<(u64, u64)> {
         .then(|| (u64::from(info.vol), (u64::from(info.idx_hi) << 32) | u64::from(info.idx_lo)))
 }
 
+#[inline]
+pub fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    if (std::os::windows::fs::MetadataExt::file_attributes(meta) & 0x400) != 0 {
+        return true;
+    }
+    meta.file_type().is_symlink()
+}
+
+/// Strips Windows `\\?\` verbatim prefixes (`\\?\C:\...` -> `C:\...`, `\\?\UNC\srv\sh` -> `\\srv\sh`).
+pub fn strip_verbatim_prefix(p: &Path) -> PathBuf {
+    let Some(s) = p.to_str() else { return p.to_path_buf() };
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\").or_else(|| s.strip_prefix(r"\\?\unc\")) {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
+    s.strip_prefix(r"\\?\").map_or_else(|| p.to_path_buf(), PathBuf::from)
+}
+
 pub fn user_home_dir() -> Option<PathBuf> {
     if is_elevated_setid() {
         return None;
     }
     env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| env::var_os("USERPROFILE").filter(|v| !v.is_empty()).map(PathBuf::from))
-        .filter(|p| p.is_absolute() && p != Path::new("/"))
+        .filter(|p| p.is_absolute() && p.parent().is_some() && !is_volatile_tmp_path(p))
+}
+
+pub fn env_abs_dir(key: &str) -> Option<PathBuf> {
+    let p = PathBuf::from(env::var_os(key).filter(|v| !is_elevated_setid() && !v.is_empty())?);
+    (p.is_absolute() && p.parent().is_some() && !is_volatile_tmp_path(&p)).then_some(p)
+}
+
+fn is_volatile_slash_str(raw: &str) -> bool {
+    let slash = raw.replace('\\', "/");
+    let s = slash.strip_prefix("//?/").unwrap_or(&slash);
+    if ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/dev/shm", "/run/shm"]
+        .iter()
+        .any(|bad| s == *bad || s.strip_prefix(bad).is_some_and(|r| r.starts_with('/')))
+    {
+        return true;
+    }
+    let after = if s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':'
+    {
+        &s[2..]
+    } else {
+        s
+    };
+    let low = after.to_ascii_lowercase();
+    low == "/windows/temp" || low.starts_with("/windows/temp/")
 }
 
 fn is_volatile_lexical(cand: &Path) -> bool {
-    let norm = normalize_lexical(cand);
-    let s = norm.to_string_lossy();
-    for bad in ["/tmp", "/private/tmp", "/dev/shm", "/run/shm"] {
-        if s == bad || s.strip_prefix(bad).is_some_and(|r| r.starts_with('/')) {
-            return true;
-        }
-    }
-    false
+    is_volatile_slash_str(&cand.to_string_lossy())
+        || is_volatile_slash_str(&normalize_lexical(cand).to_string_lossy())
 }
 
 fn walk_volatile_check(p: &Path, acc: &mut PathBuf, hops: &mut usize) -> bool {
-    use std::path::Component;
     for comp in p.components() {
         match comp {
             Component::Prefix(pre) => {
@@ -398,8 +401,15 @@ fn walk_volatile_check(p: &Path, acc: &mut PathBuf, hops: &mut usize) -> bool {
                 acc.push(pre.as_os_str());
             }
             Component::RootDir => {
+                let saved = acc.components().find_map(|c| match c {
+                    Component::Prefix(pre) => Some(PathBuf::from(pre.as_os_str())),
+                    _ => None,
+                });
                 acc.clear();
-                acc.push(Path::new("/"));
+                if let Some(pre) = saved {
+                    acc.push(pre);
+                }
+                acc.push(comp.as_os_str());
             }
             Component::CurDir => {}
             Component::ParentDir => {
@@ -418,9 +428,7 @@ fn walk_volatile_check(p: &Path, acc: &mut PathBuf, hops: &mut usize) -> bool {
                         return true;
                     }
                     *hops += 1;
-                    if target.is_absolute() {
-                        acc.clear();
-                    } else {
+                    if !target.is_absolute() {
                         acc.pop();
                     }
                     if walk_volatile_check(&target, acc, hops) {
@@ -437,38 +445,85 @@ fn walk_volatile_check(p: &Path, acc: &mut PathBuf, hops: &mut usize) -> bool {
 }
 
 pub fn is_volatile_tmp_path(p: &Path) -> bool {
-    if is_volatile_lexical(p) {
-        return true;
+    is_volatile_lexical(p) || walk_volatile_check(p, &mut PathBuf::new(), &mut 0)
+}
+
+/// Resolves symlinks in the deepest existing ancestor prefix of `p` (e.g. macOS `/var -> /private/var`
+/// or dotfile-symlinked `~/.config`), then re-attaches any non-existent trailing components.
+pub fn canonicalize_existing_prefix(p: &Path) -> PathBuf {
+    let mut cur = p;
+    let mut tail = Vec::new();
+    while fs::metadata(cur).is_err() {
+        let (Some(name), Some(parent)) = (cur.file_name(), cur.parent()) else {
+            return strip_verbatim_prefix(p);
+        };
+        tail.push(name.to_os_string());
+        cur = parent;
     }
-    let mut acc = PathBuf::new();
-    let mut hops = 0usize;
-    walk_volatile_check(p, &mut acc, &mut hops)
+    let mut base =
+        strip_verbatim_prefix(&fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf()));
+    for seg in tail.into_iter().rev() {
+        base.push(seg);
+    }
+    base
+}
+
+fn local_cache_base() -> Option<PathBuf> {
+    let raw = if cfg!(windows) {
+        env_abs_dir("LOCALAPPDATA").or_else(|| Some(user_home_dir()?.join("AppData/Local")))?
+    } else {
+        env_abs_dir("XDG_CACHE_HOME").or_else(|| Some(user_home_dir()?.join(".cache")))?
+    };
+    let canon = canonicalize_existing_prefix(&raw);
+    (!is_volatile_tmp_path(&canon)).then_some(canon)
 }
 
 pub fn scratch_base_dir() -> Option<PathBuf> {
-    if !is_elevated_setid()
-        && let Some(raw) = env::var_os("TMPDIR").filter(|v| !v.is_empty())
-    {
-        let p = PathBuf::from(raw);
-        if p.is_absolute() && !is_volatile_tmp_path(&p) {
-            return Some(p);
-        }
+    if is_elevated_setid() {
+        return None;
     }
-    let base = if !is_elevated_setid()
-        && let Some(xdg) = env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty())
-    {
-        PathBuf::from(xdg).join("scratch")
-    } else if cfg!(windows) {
-        env::var_os("LOCALAPPDATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| user_home_dir().map(|h| h.join("AppData").join("Local")))?
-            .join("zpeek")
-            .join("scratch")
+    if let Some(p) = env_abs_dir("TMPDIR") {
+        if fs::symlink_metadata(&p)
+            .is_ok_and(|m| is_symlink_or_reparse(&m) && fs::metadata(&p).is_err())
+        {
+            return None;
+        }
+        let canon = canonicalize_existing_prefix(&p);
+        return (!is_volatile_tmp_path(&canon)).then_some(canon);
+    }
+    let sub = if cfg!(windows) && env_abs_dir("XDG_CACHE_HOME").is_none() {
+        "zpeek/scratch"
     } else {
-        user_home_dir()?.join(".cache").join("scratch")
+        "scratch"
     };
+    let base = env_abs_dir("XDG_CACHE_HOME")
+        .map(|p| canonicalize_existing_prefix(&p))
+        .or_else(local_cache_base)?
+        .join(sub);
     (!is_volatile_tmp_path(&base)).then_some(base)
+}
+
+pub fn zpeek_config_dir() -> Option<PathBuf> {
+    if is_elevated_setid() {
+        return None;
+    }
+    let raw = if let Some(d) = env_abs_dir("ZPEEK_CONFIG_DIR") {
+        d
+    } else {
+        let (ek, rel) = if cfg!(windows) {
+            ("APPDATA", "AppData/Roaming")
+        } else {
+            ("XDG_CONFIG_HOME", ".config")
+        };
+        env_abs_dir(ek).or_else(|| Some(user_home_dir()?.join(rel)))?.join("zpeek")
+    };
+    if fs::symlink_metadata(&raw)
+        .is_ok_and(|m| is_symlink_or_reparse(&m) && fs::metadata(&raw).is_err())
+    {
+        return None;
+    }
+    let dir = canonicalize_existing_prefix(&raw);
+    (!is_volatile_tmp_path(&dir)).then_some(dir)
 }
 
 /// Isolated test scratch directory that never writes to `/tmp` or live `~/.cache/zpeek`,
@@ -482,11 +537,11 @@ impl TestScratchDir {
         let base = scratch_base_dir().expect("cannot resolve non-/tmp scratch base dir");
         create_private_dir_all(&base).expect("create scratch base");
         let nonce = proc_nonce();
+        let clean: String =
+            tag.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
         for _ in 0..128 {
             let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let clean_tag: String =
-                tag.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-            let dir = base.join(format!("zpeek-test-{clean_tag}-{nonce:016x}-{seq}"));
+            let dir = base.join(format!("zpeek-test-{clean}-{nonce:016x}-{seq}"));
             assert!(!is_volatile_tmp_path(&dir), "refusing volatile tmp path");
             if create_private_dir_new(&dir).is_ok() {
                 return Self { path: dir };
@@ -517,110 +572,139 @@ impl Drop for TestScratchDir {
 }
 
 fn create_private_dir_new(dir: &Path) -> io::Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut b = fs::DirBuilder::new();
     #[cfg(unix)]
-    {
-        fs::DirBuilder::new().mode(0o700).create(dir)
-    }
-    #[cfg(not(unix))]
-    {
-        fs::DirBuilder::new().create(dir)
-    }
+    b.mode(0o700);
+    b.create(dir)
 }
 
 pub fn cache_root_dir() -> Option<PathBuf> {
     if is_elevated_setid() {
         return None;
     }
-    if let Some(ov) = env::var_os("ZPEEK_CACHE_DIR").filter(|v| !v.is_empty()) {
-        let p = PathBuf::from(ov);
-        return (p.is_absolute() && !is_volatile_tmp_path(&p)).then_some(p);
-    }
-    let root = if cfg!(windows) {
-        env::var_os("LOCALAPPDATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| user_home_dir().map(|h| h.join("AppData").join("Local")))?
-            .join("zpeek")
-            .join("v1")
-    } else if let Some(xdg) = env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
-        let xp = PathBuf::from(xdg);
-        if !xp.is_absolute() {
+    if let Some(p) = env_abs_dir("ZPEEK_CACHE_DIR") {
+        if fs::symlink_metadata(&p).is_ok_and(|m| is_symlink_or_reparse(&m)) {
             return None;
         }
-        xp.join("zpeek").join("v1")
-    } else {
-        user_home_dir()?.join(".cache").join("zpeek").join("v1")
-    };
+        let canon = canonicalize_existing_prefix(&p);
+        return (!is_volatile_tmp_path(&canon)).then_some(canon);
+    }
+    if !cfg!(windows)
+        && env::var_os("XDG_CACHE_HOME").is_some_and(|v| !v.is_empty())
+        && env_abs_dir("XDG_CACHE_HOME").is_none()
+    {
+        return None;
+    }
+    let root = local_cache_base()?.join("zpeek/v1");
     (!is_volatile_tmp_path(&root)).then_some(root)
+}
+
+pub fn modified_within(path: &Path, window: Duration) -> Option<bool> {
+    let mtime = fs::symlink_metadata(path).ok()?.modified().ok()?;
+    Some(match std::time::SystemTime::now().duration_since(mtime) {
+        Ok(age) => age < window,
+        Err(future) => future.duration() <= Duration::from_secs(60),
+    })
+}
+
+fn is_zpeek_owned_leaf(name: &str) -> bool {
+    matches!(name, "zpeek" | "v1")
+        || name.starts_with("zpeek-test-")
+        || name.starts_with("update-tmp.")
 }
 
 pub fn create_private_dir_all(dir: &Path) -> io::Result<()> {
     if is_volatile_tmp_path(dir) {
         return Err(io::Error::new(ErrorKind::PermissionDenied, "refusing volatile /tmp path"));
     }
-    #[cfg(unix)]
-    {
-        let mut cur = PathBuf::new();
-        for comp in dir.components() {
-            cur.push(comp);
-            if cur == Path::new("/") {
-                continue;
+    let mut cur = PathBuf::new();
+    let mut created_leaf = false;
+    for comp in dir.components() {
+        cur.push(comp);
+        if matches!(comp, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        let leaf_s = cur.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        match fs::symlink_metadata(&cur) {
+            Ok(m) if !is_symlink_or_reparse(&m) && m.is_dir() => {
+                created_leaf = false;
             }
-            match fs::symlink_metadata(&cur) {
-                Ok(m) => {
-                    if m.file_type().is_symlink() || !m.is_dir() {
+            // Allow OS ancestor symlinks (e.g. macOS `/var -> /private/var`) above non-zpeek dirs.
+            Ok(m)
+                if cur != dir
+                    && !is_zpeek_owned_leaf(leaf_s)
+                    && m.file_type().is_symlink()
+                    && fs::metadata(&cur).is_ok_and(|tm| tm.is_dir())
+                    && !is_volatile_tmp_path(&cur) =>
+            {
+                created_leaf = false;
+            }
+            Ok(_) => {
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "refusing symlink/junction in private path",
+                ));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => match create_private_dir_new(&cur) {
+                Ok(()) => created_leaf = true,
+                Err(ce) if ce.kind() == ErrorKind::AlreadyExists => {
+                    let m = fs::symlink_metadata(&cur)?;
+                    if is_symlink_or_reparse(&m) || !m.is_dir() {
                         return Err(io::Error::new(
                             ErrorKind::PermissionDenied,
-                            "refusing symlink or non-directory in private cache path",
+                            "race with non-directory",
                         ));
                     }
+                    created_leaf = false;
                 }
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    match fs::DirBuilder::new().mode(0o700).create(&cur) {
-                        Ok(()) => {}
-                        Err(ce) if ce.kind() == ErrorKind::AlreadyExists => {
-                            let m = fs::symlink_metadata(&cur)?;
-                            if m.file_type().is_symlink() || !m.is_dir() {
-                                return Err(io::Error::new(
-                                    ErrorKind::PermissionDenied,
-                                    "race with non-directory",
-                                ));
-                            }
-                        }
-                        Err(ce) => return Err(ce),
-                    }
-                }
-                Err(e) => return Err(e),
-            }
+                Err(ce) => return Err(ce),
+            },
+            Err(e) => return Err(e),
         }
+    }
+    #[cfg(not(unix))]
+    let _ = created_leaf;
+    #[cfg(unix)]
+    {
         let mut dir_opts = OpenOptions::new();
         dir_opts.read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
         let dir_fd = dir_opts.open(dir)?;
         let meta = dir_fd.metadata()?;
-        if !meta.is_dir() || meta.uid() != euid() {
+        if !meta.is_dir() {
             return Err(io::Error::new(
                 ErrorKind::PermissionDenied,
-                "private cache directory is owned by a different user",
+                "private path is not a directory",
             ));
         }
-        if (meta.permissions().mode() & 0o077) != 0 {
-            dir_fd.set_permissions(fs::Permissions::from_mode(0o700))?;
+        let own_leaf = created_leaf
+            || dir.file_name().and_then(|s| s.to_str()).is_some_and(is_zpeek_owned_leaf);
+        if own_leaf {
+            if meta.uid() != euid() {
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "private cache directory owned by another user",
+                ));
+            }
+            if (meta.permissions().mode() & 0o077) != 0 {
+                dir_fd.set_permissions(fs::Permissions::from_mode(0o700))?;
+            }
         }
-        Ok(())
     }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(dir)
-    }
+    Ok(())
 }
 
 pub fn open_private_ro(path: &Path) -> Option<(File, fs::Metadata)> {
+    #[cfg(not(unix))]
+    if fs::symlink_metadata(path).is_ok_and(|m| is_symlink_or_reparse(&m)) {
+        return None;
+    }
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     let f = opts.open(path).ok()?;
-    let m = f.metadata().ok().filter(|m| m.is_file())?;
+    let m = f.metadata().ok().filter(|m| !is_symlink_or_reparse(m) && m.is_file())?;
     #[cfg(unix)]
     {
         if m.uid() != euid() || m.nlink() != 1 {
@@ -633,13 +717,18 @@ pub fn open_private_ro(path: &Path) -> Option<(File, fs::Metadata)> {
     Some((f, m))
 }
 
-pub fn open_private_rw(path: &Path, truncate: bool) -> io::Result<File> {
+pub fn open_private_rw(path: &Path, append: bool) -> io::Result<File> {
     ignore_benign_signals();
     if is_volatile_tmp_path(path) {
         return Err(io::Error::new(ErrorKind::PermissionDenied, "refusing volatile /tmp path"));
     }
     let mut opts = OpenOptions::new();
-    opts.read(true).write(true).create(true);
+    opts.read(true).create(true);
+    if append {
+        opts.append(true);
+    } else {
+        opts.write(true);
+    }
     #[cfg(unix)]
     opts.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     let f = opts.open(path)?;
@@ -652,9 +741,6 @@ pub fn open_private_rw(path: &Path, truncate: bool) -> io::Result<File> {
         if (m.permissions().mode() & 0o777) != 0o600 {
             let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
         }
-    }
-    if truncate {
-        f.set_len(0)?;
     }
     Ok(f)
 }
@@ -687,18 +773,22 @@ pub fn atomic_replace_file(staged: &Path, target: &Path) -> io::Result<()> {
     match fs::rename(staged, target) {
         Ok(()) => Ok(()),
         #[cfg(windows)]
-        Err(e) if e.kind() == ErrorKind::PermissionDenied && target.exists() => {
+        Err(_) if target.exists() => {
             let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let retired = target.with_extension(format!("retire.{}.{seq}", std::process::id()));
-            let _ = fs::remove_file(&retired);
-            fs::rename(target, &retired)?;
+            let old = target.with_file_name(format!(
+                ".{}.old.{}.{seq}",
+                target.file_name().and_then(|n| n.to_str()).unwrap_or("zpeek.exe"),
+                std::process::id()
+            ));
+            let _ = fs::remove_file(&old);
+            fs::rename(target, &old)?;
             match fs::rename(staged, target) {
                 Ok(()) => {
-                    let _ = fs::remove_file(&retired);
+                    let _ = fs::remove_file(&old);
                     Ok(())
                 }
                 Err(re) => {
-                    let _ = fs::rename(&retired, target);
+                    let _ = fs::rename(&old, target);
                     Err(re)
                 }
             }
@@ -721,46 +811,98 @@ pub fn atomic_write_private(target: &Path, tag: &str, payload: &[u8]) -> io::Res
     res
 }
 
+fn is_win_umbrella_str(raw: &str) -> bool {
+    let slash = raw.replace('\\', "/");
+    let s = slash.strip_prefix("//?/").unwrap_or(&slash);
+    if s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':' {
+        let after = s[2..].trim_matches('/').to_ascii_lowercase();
+        return !after.contains('/')
+            && (after.is_empty()
+                || matches!(after.as_str(), "users" | "windows" | "programdata")
+                || after.starts_with("program files"));
+    }
+    false
+}
+
+fn resolve_for_umbrella(dir: &Path) -> PathBuf {
+    if let Ok(c) = fs::canonicalize(dir) {
+        return strip_verbatim_prefix(&c);
+    }
+    let abs = if dir.is_absolute() {
+        strip_verbatim_prefix(dir)
+    } else {
+        env::current_dir()
+            .map(|c| strip_verbatim_prefix(&c).join(dir))
+            .unwrap_or_else(|_| dir.to_path_buf())
+    };
+    let mut acc = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => acc.push(p.as_os_str()),
+            Component::RootDir => acc.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                acc.push(seg);
+                if let Ok(c) = fs::canonicalize(&acc) {
+                    acc = strip_verbatim_prefix(&c);
+                }
+            }
+            Component::ParentDir => {
+                if let Ok(c) = fs::canonicalize(&acc) {
+                    acc = strip_verbatim_prefix(&c);
+                }
+                acc.pop();
+            }
+        }
+    }
+    fs::canonicalize(&acc).map_or(acc, |c| strip_verbatim_prefix(&c))
+}
+
 pub fn check_umbrella_dir(dir: &Path, max_depth: Option<usize>) -> Result<(), String> {
     if max_depth.is_some_and(|d| d <= 2)
         || env::var_os("ZPEEK_ALLOW_UMBRELLA").is_some_and(|v| v == "1")
     {
         return Ok(());
     }
-    let canon = fs::canonicalize(dir).unwrap_or_else(|_| normalize_lexical(dir));
-    let home = user_home_dir().map(|h| fs::canonicalize(&h).unwrap_or(h));
-
+    let canon = resolve_for_umbrella(dir);
+    let home = user_home_dir().map(|h| strip_verbatim_prefix(&fs::canonicalize(&h).unwrap_or(h)));
+    let raw = dir.to_string_lossy();
     let s = canon.to_string_lossy();
-    let is_sys_umbrella = matches!(
-        s.as_ref(),
-        "/" | "/home"
-            | "/Users"
-            | "/Volumes"
-            | "/mnt"
-            | "/media"
-            | "/run"
-            | "/run/media"
-            | "/proc"
-            | "/sys"
-            | "/dev"
-            | "/var"
-    ) || s.starts_with("/proc/")
-        || s.starts_with("/sys/");
-
-    let is_home_umbrella = home.as_ref().is_some_and(|h| {
-        canon == *h
-            || canon == h.join("Desktop")
-            || canon == h.join("Desktop").join("Personal_Projects")
-            || canon == h.join(".cache")
-            || canon == h.join(".local").join("share")
-            || canon == h.join("Library")
-            || canon == h.join("AppData")
+    const SYS_ROOTS: [&str; 12] = [
+        "/",
+        "/home",
+        "/Users",
+        "/Volumes",
+        "/mnt",
+        "/media",
+        "/run",
+        "/run/media",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/var",
+    ];
+    let is_sys = canon.parent().is_none()
+        || SYS_ROOTS.contains(&s.as_ref())
+        || SYS_ROOTS.contains(&raw.as_ref())
+        || s.starts_with("/proc/")
+        || s.starts_with("/sys/")
+        || raw.starts_with("/proc/")
+        || raw.starts_with("/sys/")
+        || is_win_umbrella_str(&raw)
+        || is_win_umbrella_str(&s);
+    let is_home = home.as_ref().is_some_and(|h| {
+        ["", "Desktop", "Desktop/Personal_Projects", ".cache", ".local/share", "Library", "AppData"]
+            .iter()
+            .any(|rel| if rel.is_empty() { canon == *h } else { canon == h.join(rel) })
     });
-
-    let is_extra = env::var_os("ZPEEK_EXTRA_UMBRELLA_DIRS")
-        .is_some_and(|raw| env::split_paths(&raw).any(|p| !p.as_os_str().is_empty() && canon == p));
-
-    if is_sys_umbrella || is_home_umbrella || is_extra {
+    let is_extra = env::var_os("ZPEEK_EXTRA_UMBRELLA_DIRS").is_some_and(|raw| {
+        env::split_paths(&raw).any(|p| {
+            !p.as_os_str().is_empty()
+                && canon == strip_verbatim_prefix(&fs::canonicalize(&p).unwrap_or(p))
+        })
+    });
+    if is_sys || is_home || is_extra {
         return Err(format!(
             "refusing unbounded recursive scan on umbrella path '{}' (pass a specific dataset directory or `ZPEEK_ALLOW_UMBRELLA=1`)",
             dir.display()
@@ -770,12 +912,11 @@ pub fn check_umbrella_dir(dir: &Path, max_depth: Option<usize>) -> Result<(), St
 }
 
 fn normalize_lexical(p: &Path) -> PathBuf {
-    let base = if p.is_absolute() {
+    let mut out = if p.is_absolute() {
         PathBuf::new()
     } else {
         env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
     };
-    let mut out = base;
     for comp in p.components() {
         match comp {
             Component::CurDir => {}
@@ -790,23 +931,19 @@ fn normalize_lexical(p: &Path) -> PathBuf {
 
 pub fn sanitize_tty_str(input: &str, is_tty: bool) -> String {
     let needs_escape = input.chars().any(|ch| {
-        let code = ch as u32;
-        if ch == '\n' || ch == '\t' {
-            false
-        } else {
-            code < 0x20 || code == 0x7f || (0x80..=0x9f).contains(&code)
-        }
+        let c = ch as u32;
+        ch != '\n' && ch != '\t' && (c < 0x20 || c == 0x7f || (0x80..=0x9f).contains(&c))
     });
     if !is_tty && !needs_escape {
         return input.to_string();
     }
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
-        let code = ch as u32;
+        let c = ch as u32;
         if ch == '\n' || ch == '\t' {
             out.push(' ');
-        } else if code < 0x20 || code == 0x7f || (0x80..=0x9f).contains(&code) {
-            let _ = write!(out, "\\x{code:02x}");
+        } else if c < 0x20 || c == 0x7f || (0x80..=0x9f).contains(&c) {
+            let _ = write!(out, "\\x{c:02x}");
         } else {
             out.push(ch);
         }
@@ -820,9 +957,8 @@ pub fn clamp_cell_str(s: &str, max_chars: usize) -> String {
     if clean.chars().count() <= max_chars {
         return clean;
     }
-    let byte_len = s.len();
     let head: String = clean.chars().take(max_chars.saturating_sub(14)).collect();
-    format!("{head}…[{byte_len}B]")
+    format!("{head}…[{}B]", s.len())
 }
 
 pub fn json_escape_into(out: &mut String, s: &str) {
@@ -849,20 +985,73 @@ pub fn json_quote(s: &str) -> String {
     out
 }
 
+/// Zero-overhead single-buffer JSON builder eliminating intermediate `String` allocations.
+pub struct JsonBuf(pub String);
+
+impl JsonBuf {
+    pub fn with_capacity(cap: usize) -> Self {
+        Self(String::with_capacity(cap))
+    }
+    pub fn raw(&mut self, s: &str) -> &mut Self {
+        self.0.push_str(s);
+        self
+    }
+    pub fn ch(&mut self, c: char) -> &mut Self {
+        self.0.push(c);
+        self
+    }
+    pub fn str(&mut self, s: &str) -> &mut Self {
+        self.0.push('"');
+        json_escape_into(&mut self.0, s);
+        self.0.push('"');
+        self
+    }
+    pub fn kv_str(&mut self, p: &str, k: &str, v: &str) -> &mut Self {
+        let _ = write!(self.0, "{p}\"{k}\":");
+        self.str(v)
+    }
+    pub fn kv_opt_str(&mut self, p: &str, k: &str, v: Option<&str>) -> &mut Self {
+        let _ = write!(self.0, "{p}\"{k}\":");
+        if let Some(s) = v { self.str(s) } else { self.raw("null") }
+    }
+    pub fn kv_u64(&mut self, p: &str, k: &str, v: u64) -> &mut Self {
+        let _ = write!(self.0, "{p}\"{k}\":{v}");
+        self
+    }
+    pub fn kv_opt_u64(&mut self, p: &str, k: &str, v: Option<u64>) -> &mut Self {
+        match v {
+            Some(n) => self.kv_u64(p, k, n),
+            None => self.raw(&format!("{p}\"{k}\":null")),
+        }
+    }
+    pub fn kv_bool(&mut self, p: &str, k: &str, v: bool) -> &mut Self {
+        let _ = write!(self.0, "{p}\"{k}\":{v}");
+        self
+    }
+    pub fn arr<T>(
+        &mut self,
+        it: impl IntoIterator<Item = T>,
+        mut f: impl FnMut(&mut Self, T),
+    ) -> &mut Self {
+        for (i, item) in it.into_iter().enumerate() {
+            if i > 0 {
+                self.0.push(',');
+            }
+            f(self, item);
+        }
+        self
+    }
+}
+
 pub fn peak_rss_kib() -> u64 {
     #[cfg(target_os = "linux")]
-    {
-        let mut buf = Vec::with_capacity(4096);
-        if let Ok(f) = File::open("/proc/self/status")
-            && f.take(16384).read_to_end(&mut buf).is_ok()
-        {
-            for line in String::from_utf8_lossy(&buf).lines() {
-                if let Some(rest) = line.strip_prefix("VmHWM:") {
-                    let digits: String =
-                        rest.trim_start().chars().take_while(|c| c.is_ascii_digit()).collect();
-                    if let Ok(v) = digits.parse::<u64>() {
-                        return v;
-                    }
+    if let Ok(s) = fs::read_to_string("/proc/self/status") {
+        for line in s.lines() {
+            if let Some(rest) = line.strip_prefix("VmHWM:") {
+                let d: String =
+                    rest.trim_start().chars().take_while(char::is_ascii_digit).collect();
+                if let Ok(v) = d.parse::<u64>() {
+                    return v;
                 }
             }
         }
@@ -871,21 +1060,63 @@ pub fn peak_rss_kib() -> u64 {
     unsafe {
         let mut ru = core::mem::zeroed::<libc::rusage>();
         if libc::getrusage(libc::RUSAGE_SELF, &mut ru) == 0 {
-            #[cfg(target_os = "macos")]
-            return (ru.ru_maxrss as u64) / 1024;
-            #[cfg(not(target_os = "macos"))]
-            return ru.ru_maxrss as u64;
+            return if cfg!(target_os = "macos") {
+                (ru.ru_maxrss as u64) / 1024
+            } else {
+                ru.ru_maxrss as u64
+            };
+        }
+    }
+    #[cfg(windows)]
+    unsafe {
+        #[repr(C)]
+        struct Pmc {
+            cb: u32,
+            pf: u32,
+            peak_ws: usize,
+            rest: [usize; 7],
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut core::ffi::c_void;
+            fn K32GetProcessMemoryInfo(p: *mut core::ffi::c_void, pmc: *mut Pmc, cb: u32) -> i32;
+        }
+        let mut pmc =
+            Pmc { cb: core::mem::size_of::<Pmc>() as u32, pf: 0, peak_ws: 0, rest: [0; 7] };
+        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 {
+            return (pmc.peak_ws / 1024) as u64;
         }
     }
     0
 }
 
-pub fn utf8_floor_boundary(s: &str, mut idx: usize) -> usize {
-    if idx >= s.len() {
-        return s.len();
+#[cfg(windows)]
+pub fn spawn_without_std_handle_inherit(cmd: &mut std::process::Command) {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(id: u32) -> isize;
+        fn GetHandleInformation(h: isize, flags: *mut u32) -> i32;
+        fn SetHandleInformation(h: isize, mask: u32, flags: u32) -> i32;
     }
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
+    let mut saved = [(0isize, false); 3];
+    for (slot, id) in saved.iter_mut().zip([(-10i32) as u32, (-11i32) as u32, (-12i32) as u32]) {
+        let h = unsafe { GetStdHandle(id) };
+        let mut flags = 0u32;
+        if h != 0
+            && h != -1
+            && unsafe { GetHandleInformation(h, &mut flags) } != 0
+            && (flags & 1) != 0
+            && unsafe { SetHandleInformation(h, 1, 0) } != 0
+        {
+            *slot = (h, true);
+        }
     }
-    idx
+    let _ = cmd.spawn();
+    for (h, restore) in saved {
+        if restore {
+            unsafe {
+                let _ = SetHandleInformation(h, 1, 1);
+            }
+        }
+    }
 }

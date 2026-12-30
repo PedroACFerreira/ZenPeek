@@ -20,9 +20,10 @@ First public release.
 - Text, `--llm`, and `--json` output, with `--columns`, `--table`, and `--sample` filters.
 - `zpeek diff` compares schemas, null rates, and hazards between two datasets.
 - `--hazards-only` exits with code `4` on error-severity hazards.
-- `--doctor`, `--verify`, `--bench`, `--stats`, `--audit-agents [--fix]`, `--unwire-agents`, `--update`, and `--uninstall [--purge]`.
+- `--doctor`, `--verify`, `--bench`, `--stats`, `--audit-agents [--fix]`, `--unwire-agents`, `--update [--check] [--force]`, `--auto-update [on | off | status]`, and `--uninstall [--purge]`.
 
 ### Packaging
 
-- Static `musl` builds for Linux `x86_64` and `aarch64`, plus Linux `gnu` (`x86_64`), macOS (`arm64` and `x86_64`), and Windows (`x86_64`).
+- Prebuilt archives for all 8 targets: static `musl` and `gnu` builds for Linux (`x86_64` and `aarch64`), macOS 11+ (`arm64` and `x86_64`), and Windows 10 / Windows Server 2016+ (`x86_64` and `ARM64`).
+- SHA-256-verified GitHub Releases self-update (`zpeek --update`) and opt-out 24h background auto-update (`zpeek --auto-update off`, `ZPEEK_NO_AUTO_UPDATE=1`, `ZPEEK_OFFLINE=1`).
 - Install scripts for Unix shells and PowerShell with SHA-256 checks, a Homebrew formula, and a Nix flake.

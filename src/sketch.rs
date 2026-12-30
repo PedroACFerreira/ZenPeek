@@ -1,6 +1,8 @@
 //! Unified dataset X-ray model (`DatasetXray`, `TableXray`, `ColumnXray`) and
 //! `Hll10` HyperLogLog distinct-value sketch (`1,024` registers).
 
+use std::path::Path;
+
 use crate::hazards::DataHazard;
 
 #[derive(Clone)]
@@ -26,9 +28,9 @@ impl Hll10 {
     }
 
     pub fn merge(&mut self, other: &Self) {
-        for i in 0..1024 {
-            if other.regs[i] > self.regs[i] {
-                self.regs[i] = other.regs[i];
+        for (dst, &src) in self.regs.iter_mut().zip(&other.regs) {
+            if src > *dst {
+                *dst = src;
             }
         }
     }
@@ -40,9 +42,7 @@ impl Hll10 {
         let mut zeros = 0usize;
         for &r in &self.regs {
             sum += f64::exp2(-(r as f64));
-            if r == 0 {
-                zeros += 1;
-            }
+            zeros += usize::from(r == 0);
         }
         let raw = ALPHA * M * M / sum;
         let est = if raw <= 2.5 * M && zeros > 0 { M * (M / (zeros as f64)).ln() } else { raw };
@@ -50,7 +50,7 @@ impl Hll10 {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ColumnXray {
     pub name: String,
     pub data_type: String,
@@ -67,10 +67,10 @@ pub struct ColumnXray {
     pub uncompressed_bytes: Option<u64>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct TableXray {
     pub name: String,
-    pub kind: String, // "table", "view", "dataset", "partitioned_parquet"
+    pub kind: String,
     pub row_count: Option<u64>,
     pub row_count_exact: bool,
     pub row_groups_or_pages: Option<u64>,
@@ -79,23 +79,57 @@ pub struct TableXray {
     pub sample_rows: Vec<Vec<String>>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct DatasetXray {
     pub source_label: String,
-    pub format: String, // "parquet", "parquet_dir", "sqlite", "duckdb", "arrow_ipc", "csv", "tsv", "psv", "jsonl"
+    pub format: String,
     pub file_bytes: u64,
     pub uncompressed_bytes: Option<u64>,
     pub shard_count: usize,
     pub created_by: Option<String>,
     pub partition_keys: Vec<String>,
     pub cache_status: String,
-    pub scan_mode: String, // "footer_zero_scan", "btree_zero_lock", "window_xray", "full_scan"
+    pub scan_mode: String,
     pub tables: Vec<TableXray>,
     pub hazards: Vec<DataHazard>,
 }
 
+pub fn transpose_col_samples(
+    per_col: &[Vec<String>],
+    rows: usize,
+    cols: usize,
+) -> Vec<Vec<String>> {
+    if per_col.iter().all(Vec::is_empty) {
+        return Vec::new();
+    }
+    (0..rows)
+        .map(|r| {
+            (0..cols)
+                .map(|c| {
+                    per_col.get(c).and_then(|v| v.get(r)).cloned().unwrap_or_else(|| "…".into())
+                })
+                .collect()
+        })
+        .collect()
+}
+
 impl DatasetXray {
-    pub fn primary_table(&self) -> Option<&TableXray> {
-        self.tables.first()
+    pub fn empty(
+        path: &Path,
+        fmt: &str,
+        file_bytes: u64,
+        scan_mode: &str,
+        hazards: Vec<DataHazard>,
+    ) -> Self {
+        Self {
+            source_label: path.display().to_string(),
+            format: fmt.to_string(),
+            file_bytes,
+            shard_count: 1,
+            cache_status: "none".to_string(),
+            scan_mode: scan_mode.to_string(),
+            hazards,
+            ..Default::default()
+        }
     }
 }

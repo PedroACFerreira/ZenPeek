@@ -36,7 +36,7 @@ curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenPeek/main/script
 
 This puts `zpeek` in `~/.local/bin`. On Linux it downloads the static `musl` build and checks it against `SHA256SUMS`; if no release is available for your machine, it builds from source.
 
-On Windows (`x86_64`), run in PowerShell:
+On Windows 10 / Windows Server 2016 or newer (`x86_64` and `ARM64`), run in PowerShell:
 
 ```powershell
 irm https://raw.githubusercontent.com/PedroACFerreira/ZenPeek/main/scripts/install.ps1 | iex
@@ -51,7 +51,7 @@ cargo install --locked --git https://github.com/PedroACFerreira/ZenPeek zenpeek
 nix profile install github:PedroACFerreira/ZenPeek
 ```
 
-**Older or minimal Linux.** The `x86_64` (`1.3 MiB`) and `aarch64` (`1.1 MiB`) `musl` builds are fully static and need no system libraries, not even glibc. They are built to run on Debian 8 and later, RHEL / CentOS 7 and later, Alpine, NixOS, Ubuntu, and Fedora. Each [release](https://github.com/PedroACFerreira/ZenPeek/releases) also carries a Linux `gnu` build, macOS 11+ (`arm64` and `x86_64`), and Windows (`x86_64`).
+**Older or minimal Linux, macOS, and Windows.** The `x86_64` (`1.3 MiB`) and `aarch64` (`1.1 MiB`) Linux `musl` builds are fully static and need no system libraries, not even glibc. They are built to run on Debian 8 and later, RHEL / CentOS 7 and later, Alpine, NixOS, Ubuntu, and Fedora. Each [release](https://github.com/PedroACFerreira/ZenPeek/releases) ships all 8 prebuilt targets: Linux `musl` and `gnu` (`x86_64` and `aarch64`), macOS 11+ (`arm64` and `x86_64`), and Windows 10 / Server 2016+ (`x86_64` and `ARM64`).
 
 To remove it, run `zpeek --uninstall` (add `--purge` to delete its cache too).
 
@@ -103,12 +103,13 @@ Piped input works for CSV and JSONL (`cat rows.csv | zpeek -`), and `.gz` / `.zs
 **Maintenance and coding agents**
 
 ```sh
-zpeek --doctor               # SIMD backend, cache location, companion tools
+zpeek --doctor               # SIMD backend, auto-update status, cache location, companion tools
 zpeek --verify events.csv    # compare the quick answer with a full read
 zpeek --bench events.csv     # time and peak memory on your own file
 zpeek --audit-agents --fix   # add a zpeek skill file for installed coding agents
 zpeek --unwire-agents        # remove those skill files
-zpeek --update               # check whether a newer release exists
+zpeek --update               # upgrade from GitHub Releases (`--check` to check only, `--force` to reinstall)
+zpeek --auto-update off      # toggle or inspect 24h background updates (`on | off | status`)
 ```
 
 `--audit-agents --fix` only adds a standalone `SKILL.md` for Claude Code, Codex, Cursor, Grok Build, Antigravity, OpenCode, Aider, and Raptor when they are installed. It never edits your existing instruction files.
@@ -140,7 +141,7 @@ AMD Ryzen 9 9950X3D on Fedora Linux, `hyperfine 2.0` medians, hardware PMU instr
 3. **Check for hazards.** Every pass looks for the problems that break imports, and each finding has a stable code, a severity, and a location.
 4. **Print one bounded card.** Cell widths, column counts, and sample rows are capped, so a very wide table cannot flood a terminal or a prompt.
 
-Results are cached in `~/.cache/zpeek/v1` with private permissions and a per-user key. SQLite files and Parquet folders are always read fresh. There is no daemon, telemetry is off by default, and the only command that uses the network is `--update`.
+Results are cached in `~/.cache/zpeek/v1` with private permissions and a per-user key. SQLite files and Parquet folders are always read fresh. There is no daemon and telemetry is off by default. Dataset inspection never uses the network; standalone user installs check GitHub Releases at most once every 24 hours in the background (verifying full archive SHA-256 against `SHA256SUMS` before swap, skipped automatically for Homebrew/Nix/Cargo/system packages and CI). Disable background checks anytime with `zpeek --auto-update off`, `ZPEEK_NO_AUTO_UPDATE=1`, or `ZPEEK_OFFLINE=1`.
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) covers the parsers, limits, and cache format.
 
