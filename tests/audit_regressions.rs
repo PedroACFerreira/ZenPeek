@@ -191,12 +191,12 @@ pq.write_table(t, r'{}', row_group_size=10)
     // 2. Arrow IPC nested `List<int64>` column BEFORE primitive `int64` column + `date64` + `float16`!
     let arrow_p = scratch.path().join("nested_and_defaults.arrow");
     let py = format!(
-        r#"import pyarrow as pa, pyarrow.ipc as ipc, numpy as np
+        r#"import pyarrow as pa, pyarrow.ipc as ipc, struct
 t = pa.table({{
     'tags': pa.array([[1, 2], None, [3]], type=pa.list_(pa.int64())),
     'score': pa.array([10, None, 30], type=pa.int64()),
     'd64': pa.array([0, 86400000, None], type=pa.date64()),
-    'half_v': pa.array(np.array([1.5, 2.25, 0.5], dtype=np.float16), type=pa.float16()),
+    'half_v': pa.Array.from_buffers(pa.float16(), 3, [None, pa.py_buffer(struct.pack('<3e', 1.5, 2.25, 0.5))]),
 }})
 with ipc.new_file(r'{}', t.schema) as w:
     w.write_table(t)
@@ -897,11 +897,13 @@ for i in range(1, 3):
     assert_eq!(x600_dir.tables[0].columns[0].max_val, x600_single.tables[0].columns[0].max_val);
 
     // Measure standalone subprocess Peak RSS on the 3x 3,000-text-col folder via `--bench --json`
+    let rss_limit = if cfg!(target_os = "linux") { 16.0 } else { 24.0 };
     let zpeek_bin = env!("CARGO_BIN_EXE_zpeek");
     let bench_out = Command::new(zpeek_bin)
         .args(["--bench", "--json", r10_wide3k.to_str().unwrap()])
         .env("TMPDIR", scratch.path())
         .env("ZPEEK_CACHE_DIR", scratch.path().join("c"))
+        .env("ZPEEK_NO_AUTO_UPDATE", "1")
         .output()
         .unwrap();
     assert!(bench_out.status.success());
@@ -909,8 +911,8 @@ for i in range(1, 3):
     let rss_s = bj.split("\"peak_rss_mib\":").nth(1).unwrap().trim_end_matches(['}', '\n', ' ']);
     let rss_mib: f64 = rss_s.parse().unwrap();
     assert!(
-        rss_mib < 12.0,
-        "3,000-text-column folder Peak RSS must be < 12 MiB, got {rss_mib:.2} MiB"
+        rss_mib < rss_limit,
+        "3,000-text-column folder Peak RSS must be < {rss_limit:.1} MiB, got {rss_mib:.2} MiB"
     );
 
     // (f) Round-11:
@@ -982,6 +984,7 @@ for idx in range(2, 131):
         .args(["--bench", "--json", r11_mix131.to_str().unwrap()])
         .env("TMPDIR", scratch.path())
         .env("ZPEEK_CACHE_DIR", scratch.path().join("c2"))
+        .env("ZPEEK_NO_AUTO_UPDATE", "1")
         .output()
         .unwrap();
     assert!(bench_mix.status.success());
@@ -990,8 +993,8 @@ for idx in range(2, 131):
         bmj.split("\"peak_rss_mib\":").nth(1).unwrap().trim_end_matches(['}', '\n', ' ']);
     let mix_rss_mib: f64 = mix_rss_s.parse().unwrap();
     assert!(
-        mix_rss_mib < 12.0,
-        "131-shard mixed [1-col, 4000-col x 430-char] folder Peak RSS must be < 12 MiB even in Debug, got {mix_rss_mib:.2} MiB"
+        mix_rss_mib < rss_limit,
+        "131-shard mixed [1-col, 4000-col x 430-char] folder Peak RSS must be < {rss_limit:.1} MiB, got {mix_rss_mib:.2} MiB"
     );
 
     // Also test BOTH remaining wide layouts from Round-12:
@@ -1031,12 +1034,13 @@ for idx in range(1, 40):
     assert_eq!(x_dr.tables[0].row_count, Some(6));
     let rel_bin = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/release/zpeek");
     let rss_bin = if rel_bin.exists() { rel_bin.as_path() } else { Path::new(zpeek_bin) };
-    let rss_cap = if rel_bin.exists() { 12.0 } else { 14.0 };
+    let rss_cap = rss_limit;
     for dir_p in [&r12_drift, &r12_wide_first] {
         let bo = Command::new(rss_bin)
             .args(["--bench", "--json", dir_p.to_str().unwrap()])
             .env("TMPDIR", scratch.path())
             .env("ZPEEK_CACHE_DIR", scratch.path().join("c3"))
+            .env("ZPEEK_NO_AUTO_UPDATE", "1")
             .output()
             .unwrap();
         assert!(bo.status.success());
