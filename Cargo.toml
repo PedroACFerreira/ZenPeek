@@ -1,0 +1,36 @@
+[package]
+name = "zenpeek"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+authors = ["Pedro Ferreira"]
+description = "Millisecond zero-scan X-ray for Parquet, SQLite, Arrow, CSV/TSV, and JSONL datasets with built-in pipeline-hazard detection."
+repository = "https://github.com/PedroACFerreira/ZenPeek"
+documentation = "https://github.com/PedroACFerreira/ZenPeek#readme"
+readme = "README.md"
+license = "MIT OR Unlicense"
+keywords = ["parquet", "sqlite", "csv", "jsonl", "ai-agents"]
+categories = ["command-line-utilities", "development-tools", "database"]
+
+[lib]
+name = "zenpeek"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zpeek"
+path = "src/main.rs"
+
+[dependencies]
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+memchr = "2.7"
+ruzstd = "0.8"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

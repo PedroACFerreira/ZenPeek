@@ -1,0 +1,51 @@
+name: Bug report
+description: Report a wrong answer, a crash, or an install problem in ZenPeek (zpeek).
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve [PedroACFerreira/ZenPeek](https://github.com/PedroACFerreira/ZenPeek).
+        `zpeek` output can include real values from your data. Please remove anything private before posting.
+  - type: dropdown
+    id: format
+    attributes:
+      label: File format
+      options:
+        - Parquet file
+        - Parquet folder
+        - SQLite
+        - DuckDB
+        - Arrow or Feather
+        - CSV, TSV, or PSV
+        - JSONL or NDJSON
+        - Not related to a file
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What did you run, and what happened?
+      description: Include the full command and its output. For a wrong count or type, `zpeek --verify <file>` output helps.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+      description: If another tool gives a different answer, name the tool and its version.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `zpeek --version` and `zpeek --doctor`
+      description: This includes local folder names. Edit them out if you prefer.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: sample
+    attributes:
+      label: A small file that shows the problem
+      description: A script that generates one is ideal. Please do not attach private data.

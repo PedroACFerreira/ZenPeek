@@ -1,0 +1,166 @@
+name: ci
+
+# Billing guard: pushes and pull requests use Linux runners only, and docs-only edits are skipped.
+# macOS and Windows run when this workflow is started by hand, and again in release.yml.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "site/**"
+      - "assets/**"
+      - "skills/**"
+      - ".agents/**"
+      - ".github/ISSUE_TEMPLATE/**"
+      - "COPYING"
+      - "LICENSE-MIT"
+      - "UNLICENSE"
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "site/**"
+      - "assets/**"
+      - "skills/**"
+      - ".agents/**"
+      - ".github/ISSUE_TEMPLATE/**"
+      - "COPYING"
+      - "LICENSE-MIT"
+      - "UNLICENSE"
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: lint, test, static musl, and MSRV
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Check repository links and skill file sync
+        run: |
+          ./scripts/set-repo-url.sh --check
+          cmp skills/zenpeek/SKILL.md .agents/skills/zenpeek/SKILL.md
+      - name: Check formatting and Clippy
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+      - name: Check rustdoc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --no-deps --document-private-items
+      - name: Install reference tools used by the differential tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends sqlite3 unzip
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet pyarrow
+          curl -fsSL -o "$RUNNER_TEMP/duckdb.zip" https://github.com/duckdb/duckdb/releases/download/v1.4.1/duckdb_cli-linux-amd64.zip
+          unzip -q "$RUNNER_TEMP/duckdb.zip" -d "$RUNNER_TEMP/venv/bin"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Run tests
+        run: cargo test --locked --release
+      - name: Build static musl binary and check it needs no shared libraries
+        run: |
+          cargo build --locked --release --target x86_64-unknown-linux-musl
+          bin=target/x86_64-unknown-linux-musl/release/zpeek
+          if readelf -l "$bin" | grep -q INTERP || readelf -d "$bin" | grep -q NEEDED; then
+            echo "error: the musl build is not fully static" >&2
+            exit 1
+          fi
+          "$bin" --verify
+      - name: Smoke-test install.sh
+        run: |
+          stage="$RUNNER_TEMP/stage"
+          prefix="$RUNNER_TEMP/prefix/bin"
+          mkdir -p "$stage"
+          cp target/x86_64-unknown-linux-musl/release/zpeek scripts/install.sh "$stage/"
+          "$stage/install.sh" --dry-run --prefix "$prefix"
+          test ! -e "$prefix"
+          "$stage/install.sh" --prefix "$prefix"
+          "$prefix/zpeek" --version
+          "$stage/install.sh" --uninstall --prefix "$prefix"
+          test ! -e "$prefix/zpeek"
+      - name: Install Rust 1.89 (minimum supported version)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.89.0"
+      - name: Check the minimum supported Rust version
+        run: cargo +1.89.0 check --locked
+
+  desktop:
+    name: ${{ matrix.target }}
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-26-intel
+            target: x86_64-apple-darwin
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build and self-test
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          cargo build --locked --release --target ${{ matrix.target }}
+          target/${{ matrix.target }}/release/zpeek --version
+          target/${{ matrix.target }}/release/zpeek --verify
+      - name: Smoke-test install.sh with the system Bash
+        if: runner.os == 'macOS'
+        run: |
+          stage="$RUNNER_TEMP/stage"
+          prefix="$RUNNER_TEMP/prefix/bin"
+          mkdir -p "$stage"
+          cp target/${{ matrix.target }}/release/zpeek scripts/install.sh "$stage/"
+          /bin/bash "$stage/install.sh" --prefix "$prefix"
+          "$prefix/zpeek" --version
+          /bin/bash "$stage/install.sh" --uninstall --prefix "$prefix"
+          test ! -e "$prefix/zpeek"
+      - name: Smoke-test install.ps1 with PowerShell 7 and Windows PowerShell 5.1
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP 'stage'
+          $prefix = Join-Path $env:RUNNER_TEMP 'prefix\bin'
+          $null = New-Item -ItemType Directory -Force $stage
+          Copy-Item 'target\${{ matrix.target }}\release\zpeek.exe', 'scripts\install.ps1' $stage
+          $script = Join-Path $stage 'install.ps1'
+          foreach ($shell in 'pwsh', 'powershell') {
+            & $shell -NoProfile -ExecutionPolicy Bypass -File $script -Prefix $prefix -NoPath
+            if ($LASTEXITCODE -ne 0) { throw "$shell install failed" }
+            & (Join-Path $prefix 'zpeek.exe') --version
+            & $shell -NoProfile -ExecutionPolicy Bypass -File $script -Prefix $prefix -Uninstall
+            if ($LASTEXITCODE -ne 0 -or (Test-Path (Join-Path $prefix 'zpeek.exe'))) { throw "$shell uninstall failed" }
+          }

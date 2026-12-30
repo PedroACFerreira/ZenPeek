@@ -1,0 +1,198 @@
+name: release
+
+# Runs on version tags. Starting it by hand builds every archive but publishes nothing.
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v[0-9]*.[0-9]*.[0-9]*"
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  # A newer dry run replaces an older one. A tagged release is never cut off halfway.
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+
+jobs:
+  gate:
+    name: release checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check that the tag matches Cargo.toml
+        if: github.event_name == 'push'
+        run: test "${GITHUB_REF_NAME#v}" = "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install reference tools used by the differential tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends sqlite3 unzip
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet pyarrow
+          curl -fsSL -o "$RUNNER_TEMP/duckdb.zip" https://github.com/duckdb/duckdb/releases/download/v1.4.1/duckdb_cli-linux-amd64.zip
+          unzip -q "$RUNNER_TEMP/duckdb.zip" -d "$RUNNER_TEMP/venv/bin"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Check links, lints, and tests
+        run: |
+          ./scripts/set-repo-url.sh --check
+          cmp skills/zenpeek/SKILL.md .agents/skills/zenpeek/SKILL.md
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --release
+
+  build:
+    name: ${{ matrix.target }}
+    needs: gate
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            archive: tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            archive: tar.gz
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: macos-26-intel
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - os: macos-26-intel
+            target: x86_64-apple-darwin
+            archive: tar.gz
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            archive: zip
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: cargo build --locked --release --target ${{ matrix.target }}
+      - name: Check the binary and package it
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          [ "$GITHUB_EVENT_NAME" = "push" ] || version="$version-dryrun"
+          stage="zenpeek-$version-$TARGET"
+          exe=zpeek
+          [ "$RUNNER_OS" != "Windows" ] || exe=zpeek.exe
+
+          mkdir -p "$stage/docs" "$stage/skills/zenpeek"
+          cp "target/$TARGET/release/$exe" "$stage/"
+          cp README.md CHANGELOG.md SECURITY.md COPYING LICENSE-MIT UNLICENSE "$stage/"
+          cp docs/ARCHITECTURE.md docs/BENCHMARKS.md "$stage/docs/"
+          cp skills/zenpeek/SKILL.md "$stage/skills/zenpeek/"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cp scripts/install.ps1 "$stage/"
+          else
+            cp scripts/install.sh "$stage/"
+            chmod 0755 "$stage/install.sh" "$stage/$exe"
+          fi
+
+          case "$TARGET" in
+            *-linux-musl)
+              if readelf -l "$stage/$exe" | grep -q INTERP || readelf -d "$stage/$exe" | grep -q NEEDED; then
+                echo "error: $TARGET is not fully static" >&2
+                exit 1
+              fi ;;
+            *-apple-darwin)
+              codesign --force --sign - "$stage/$exe"
+              codesign --verify --verbose "$stage/$exe" ;;
+          esac
+
+          if [ "$TARGET" = "aarch64-apple-darwin" ] && [ "$(uname -m)" != "arm64" ]; then
+            file "$stage/$exe" | grep -q arm64
+          else
+            "$stage/$exe" --version
+            "$stage/$exe" --verify
+            printf '%%PDF-1.7\n' > refused.pdf
+            code=0
+            "$stage/$exe" refused.pdf || code=$?
+            test "$code" -eq 3
+          fi
+
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            7z a "$stage.zip" "$stage"
+          else
+            tar czf "$stage.tar.gz" "$stage"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive-${{ matrix.target }}
+          path: zenpeek-*.${{ matrix.archive }}
+          if-no-files-found: error
+
+  publish:
+    name: publish GitHub release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [gate, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Write SHA256SUMS and release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd artifacts
+          shopt -s nullglob
+          files=(zenpeek-*.tar.gz zenpeek-*.zip)
+          if [ "${#files[@]}" -ne 6 ]; then
+            echo "error: expected 6 archives, found ${#files[@]}" >&2
+            exit 1
+          fi
+          sha256sum "${files[@]}" > SHA256SUMS
+          cat SHA256SUMS
+          cd ..
+          awk -v want="$GITHUB_REF_NAME" '
+            /^## / { if (found) exit; if ($2 == want) { found = 1; next } }
+            found { print }
+          ' CHANGELOG.md > RELEASE_NOTES.md
+          grep -q '[^[:space:]]' RELEASE_NOTES.md
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          flags=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "ZenPeek $GITHUB_REF_NAME" \
+            --notes-file RELEASE_NOTES.md \
+            --verify-tag \
+            "${flags[@]}" \
+            artifacts/zenpeek-*.tar.gz artifacts/zenpeek-*.zip artifacts/SHA256SUMS

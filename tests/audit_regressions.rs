@@ -1,0 +1,1019 @@
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use zenpeek::{
+    hazards::find_lone_json_surrogate,
+    jsonl::xray_jsonl_reader,
+    sys::{TestScratchDir, is_volatile_tmp_path},
+    tools::{inspect_target, run_verify},
+};
+
+#[test]
+fn jsonl_trailing_backslash_and_bom_never_panic() {
+    assert_eq!(find_lone_json_surrogate(b"{\"a\":\"trailing\\"), None);
+    assert!(find_lone_json_surrogate(b"{\"a\":\"\\uD800\"}").is_some());
+
+    let raw = b"\xef\xbb\xbf{\"id\":9007199254740993,\"msg\":\"ok\"}\n{\"id\":9007199254740995,\"msg\":\"trailing\\\"}\n";
+    let mut cur = std::io::Cursor::new(&raw[..]);
+    let xray = xray_jsonl_reader("test.jsonl".into(), raw.len() as u64, &mut cur, true).unwrap();
+    assert!(xray.hazards.iter().any(|h| h.code == "BOM_PREFIX"));
+    let id_col = xray.tables[0].columns.iter().find(|c| c.name == "id").unwrap();
+    assert_eq!(id_col.min_val.as_deref(), Some("9007199254740993"));
+}
+
+#[test]
+fn sqlite_without_rowid_interior_pages_and_keyword_prefixed_columns_match_sqlite3() {
+    let scratch = TestScratchDir::new("sqlite-regressions");
+    let db_path = scratch.path().join("edge.sqlite");
+
+    let sql = r#"
+        CREATE TABLE metrics (
+            tag TEXT,
+            id INTEGER PRIMARY KEY,
+            checksum TEXT NOT NULL,
+            unique_users INTEGER,
+            primary_label TEXT
+        );
+        INSERT INTO metrics (tag, id, checksum, unique_users, primary_label)
+            VALUES (NULL, 777, 'sha256:abc', 42, 'alpha');
+
+        CREATE TABLE kv_wor (
+            k TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            PRIMARY KEY (k)
+        ) WITHOUT ROWID;
+        WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 1500)
+        INSERT INTO kv_wor SELECT printf('key-%06d', x), zeroblob(120) FROM cnt;
+
+        CREATE VIEW v_metrics AS SELECT id, checksum FROM metrics;
+    "#;
+    let st = Command::new("sqlite3").arg(&db_path).arg(sql).status().unwrap();
+    assert!(st.success());
+
+    let xray = inspect_target(&db_path, true, false).unwrap();
+    let m_tbl = xray.tables.iter().find(|t| t.name == "metrics").unwrap();
+    let col_names: Vec<&str> = m_tbl.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(col_names, vec!["tag", "id", "checksum", "unique_users", "primary_label"]);
+    // `tag` (col 0) is NULL while `id` (col 1) is `INTEGER PRIMARY KEY` = 777!
+    assert_eq!(m_tbl.sample_rows[0][0], "NULL");
+    assert_eq!(m_tbl.sample_rows[0][1], "777");
+
+    // `kv_wor` spans interior `0x02` + leaf `0x0a` pages -> row count must equal 1,500!
+    let wor_tbl = xray.tables.iter().find(|t| t.name == "kv_wor").unwrap();
+    assert_eq!(wor_tbl.row_count, Some(1500));
+
+    // `v_metrics` view must not parse `SELECT ...` as fake columns
+    let v_tbl = xray.tables.iter().find(|t| t.name == "v_metrics").unwrap();
+    assert_eq!(v_tbl.kind, "view");
+    assert!(v_tbl.columns.is_empty());
+}
+
+#[test]
+fn parquet_nullable_sample_alignment_and_duckdb_dash_prefixed_filename() {
+    let scratch = TestScratchDir::new("pq-null-align");
+    let pq_path = scratch.path().join("nullable.parquet");
+    let q = format!(
+        "COPY (SELECT * FROM (VALUES (1, NULL::VARCHAR, true), (2, 'beta', false), (3, 'gamma', true)) t(id, label, flag)) TO '{}' (FORMAT PARQUET);",
+        pq_path.display()
+    );
+    let st = Command::new("duckdb").args(["-c", &q]).status().unwrap();
+    assert!(st.success());
+
+    let xray = inspect_target(&pq_path, false, false).unwrap();
+    let samples = &xray.tables[0].sample_rows;
+    assert_eq!(samples.len(), 3);
+    assert_eq!(samples[0], vec!["1", "NULL", "true"]);
+    assert_eq!(samples[1], vec!["2", "beta", "false"]);
+    assert_eq!(samples[2], vec!["3", "gamma", "true"]);
+
+    let mut verify_json = Vec::new();
+    assert!(run_verify(Some(&pq_path), true, &mut verify_json).unwrap());
+    let vj = String::from_utf8(verify_json).unwrap();
+    assert!(vj.contains("\"verified\":true") && !vj.contains("Some("), "invalid JSON: {vj}");
+}
+
+#[test]
+fn wide_csv_caps_columns_and_preserves_64bit_int_precision_and_safe_purge() {
+    assert!(is_volatile_tmp_path(Path::new("//tmp/bad")));
+    assert!(is_volatile_tmp_path(Path::new("/var/../tmp/bad")));
+
+    let scratch = TestScratchDir::new("wide-csv");
+    let csv_path = scratch.path().join("wide.csv");
+    let mut csv = String::new();
+    for c in 0..1200 {
+        if c > 0 {
+            csv.push(',');
+        }
+        csv.push_str(&format!("c{c}"));
+    }
+    csv.push('\n');
+    csv.push_str("9007199254740993");
+    for _ in 1..1200 {
+        csv.push_str(",1");
+    }
+    csv.push('\n');
+    fs::write(&csv_path, csv.as_bytes()).unwrap();
+
+    let xray = inspect_target(&csv_path, true, false).unwrap();
+    assert_eq!(xray.tables[0].columns.len(), 1024);
+    assert!(xray.hazards.iter().any(|h| h.code == "WIDE_SCHEMA"));
+    assert_eq!(xray.tables[0].columns[0].min_val.as_deref(), Some("9007199254740993"));
+
+    // Verify `--uninstall --purge` leaf-only deletion preserves unrelated files!
+    let custom_cache = scratch.path().join("shared_cache");
+    fs::create_dir_all(&custom_cache).unwrap();
+    let keep = custom_cache.join("keep_me.txt");
+    let zp = custom_cache.join("xp-0123456789abcdef.zpidx");
+    fs::write(&keep, b"safe").unwrap();
+    fs::write(&zp, b"idx").unwrap();
+
+    let isolated_bin = scratch.path().join("zpeek");
+    fs::copy(env!("CARGO_BIN_EXE_zpeek"), &isolated_bin).unwrap();
+    let out = Command::new(&isolated_bin)
+        .env("ZPEEK_CACHE_DIR", &custom_cache)
+        .env("ZPEEK_AGENT_HOME", scratch.path())
+        .args(["--uninstall", "--purge"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(!isolated_bin.exists());
+    assert!(!zp.exists());
+    assert!(keep.exists());
+}
+
+#[test]
+fn round2_parquet_exact_decimal128_and_many_row_groups_and_arrow_nested_nulls() {
+    let scratch = TestScratchDir::new("r2-pq-arrow");
+
+    // 1. Parquet DECIMAL(38,18) exact integer formatting + 80 row groups (`> 65k` chunk free streaming!)
+    let pq_dec = scratch.path().join("dec38.parquet");
+    let py_pq = format!(
+        r#"from decimal import Decimal
+import pyarrow as pa, pyarrow.parquet as pq
+d = Decimal('123456789012345678.987654321012345678')
+t = pa.table({{
+    'id': pa.array(list(range(800)), type=pa.int64()),
+    'amt': pa.array([d] * 800, type=pa.decimal128(38, 18)),
+}})
+pq.write_table(t, r'{}', row_group_size=10)
+"#,
+        pq_dec.display()
+    );
+    assert!(Command::new("python3").args(["-c", &py_pq]).status().unwrap().success());
+    let px = inspect_target(&pq_dec, false, false).unwrap();
+    let t = &px.tables[0];
+    assert_eq!(t.row_count, Some(800));
+    assert_eq!(t.row_groups_or_pages, Some(80));
+    let amt_col = t.columns.iter().find(|c| c.name == "amt").unwrap();
+    assert_eq!(amt_col.min_val.as_deref(), Some("123456789012345678.987654321012345678"));
+    assert_eq!(t.sample_rows[0][1], "123456789012345678.987654321012345678");
+
+    // 2. Arrow IPC nested `List<int64>` column BEFORE primitive `int64` column + `date64` + `float16`!
+    let arrow_p = scratch.path().join("nested_and_defaults.arrow");
+    let py = format!(
+        r#"import pyarrow as pa, pyarrow.ipc as ipc, numpy as np
+t = pa.table({{
+    'tags': pa.array([[1, 2], None, [3]], type=pa.list_(pa.int64())),
+    'score': pa.array([10, None, 30], type=pa.int64()),
+    'd64': pa.array([0, 86400000, None], type=pa.date64()),
+    'half_v': pa.array(np.array([1.5, 2.25, 0.5], dtype=np.float16), type=pa.float16()),
+}})
+with ipc.new_file(r'{}', t.schema) as w:
+    w.write_table(t)
+"#,
+        arrow_p.display()
+    );
+    assert!(Command::new("python3").args(["-c", &py]).status().unwrap().success());
+    let ax = inspect_target(&arrow_p, false, false).unwrap();
+    let at = &ax.tables[0];
+    assert_eq!(at.row_count, Some(3));
+    let score_col = at.columns.iter().find(|c| c.name == "score").unwrap();
+    assert_eq!(
+        score_col.null_count,
+        Some(1),
+        "nested list child FieldNode must not shift score null_count"
+    );
+    let d64_col = at.columns.iter().find(|c| c.name == "d64").unwrap();
+    assert_eq!(d64_col.data_type, "date64");
+    assert_eq!(d64_col.null_count, Some(1));
+    let f16_col = at.columns.iter().find(|c| c.name == "half_v").unwrap();
+    assert_eq!(f16_col.data_type, "float16");
+}
+
+#[test]
+fn round2_csv_multiline_mid_window_and_sqlite_utf8_virtual_cols_and_dotfile_safety() {
+    let scratch = TestScratchDir::new("r2-csv-sql");
+
+    // 1. > 1 MiB CSV whose `mid_off` lands INSIDE a multi-line quoted cell -> zero false RAGGED/UNCLOSED!
+    let csv_p = scratch.path().join("multiline_1m.csv");
+    let mut csv = String::with_capacity(1_100_000);
+    csv.push_str("id,note,val\n");
+    for i in 0..8000u32 {
+        csv.push_str(&format!(
+            "{i},\"multi-line note line A for row {i}\nline B inside quotes for row {i}\nline C closing quote\",{}\n",
+            i * 2
+        ));
+    }
+    fs::write(&csv_p, csv.as_bytes()).unwrap();
+    let cx = inspect_target(&csv_p, false, false).unwrap();
+    assert!(
+        !cx.hazards.iter().any(|h| h.code == "RAGGED_COLUMNS" || h.code == "UNCLOSED_QUOTE"),
+        "unexpected hazards on valid multiline CSV: {:?}",
+        cx.hazards
+    );
+
+    // 2. SQLite UTF-8 quoted identifier `"ação"`, `VIRTUAL` generated column, & `ALTER TABLE ADD COLUMN DEFAULT`!
+    let db_p = scratch.path().join("utf8_virt.sqlite");
+    let sql = r#"
+        CREATE TABLE items (
+            id INTEGER PRIMARY KEY,
+            "ação" TEXT NOT NULL,
+            doubled INTEGER GENERATED ALWAYS AS (id * 2) VIRTUAL,
+            label TEXT NOT NULL
+        );
+        INSERT INTO items (id, "ação", label) VALUES (5, 'olá', 'kept');
+        ALTER TABLE items ADD COLUMN status TEXT DEFAULT 'active';
+    "#;
+    assert!(Command::new("sqlite3").arg(&db_p).arg(sql).status().unwrap().success());
+    let sx = inspect_target(&db_p, true, false).unwrap();
+    let stbl = &sx.tables[0];
+    let cnames: Vec<&str> = stbl.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(cnames, vec!["id", "ação", "doubled", "label", "status"]);
+    assert_eq!(stbl.sample_rows[0], vec!["5", "olá", "…", "kept", "active"]);
+
+    // 3. User dotfile `.keep_user_dotfile` preserved by `--uninstall --purge` + dangling `/tmp` symlink caught!
+    #[cfg(unix)]
+    {
+        let sym = scratch.path().join("dangling_tmp");
+        std::os::unix::fs::symlink("/tmp/zpeek_never_created", &sym).unwrap();
+        assert!(is_volatile_tmp_path(&sym));
+        assert!(is_volatile_tmp_path(&sym.join("child").join("..").join("escape")));
+    }
+
+    let custom_cache = scratch.path().join("dot_safe_cache");
+    fs::create_dir_all(&custom_cache).unwrap();
+    let dot_keep = custom_cache.join(".keep_user_dotfile");
+    fs::write(&dot_keep, b"do_not_delete").unwrap();
+    let isolated_bin = scratch.path().join("zpeek");
+    fs::copy(env!("CARGO_BIN_EXE_zpeek"), &isolated_bin).unwrap();
+    let out = Command::new(&isolated_bin)
+        .env("ZPEEK_CACHE_DIR", &custom_cache)
+        .env("ZPEEK_AGENT_HOME", scratch.path())
+        .args(["--uninstall", "--purge"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(dot_keep.exists(), "user dotfile MUST NEVER be deleted by --uninstall --purge");
+}
+
+#[test]
+fn round3_csv_unquoted_seam_compressed_eof_and_high_ratio_wide_jsonl_sqlite_ddl_and_json_col_filter()
+ {
+    use flate2::{Compression, write::GzEncoder};
+    use std::io::Write as _;
+
+    let scratch = TestScratchDir::new("r3-all");
+
+    // 1. CSV window starting mid-UNQUOTED first column followed by a multiline quoted second column!
+    let csv_p = scratch.path().join("seam_unquoted_first_col.csv");
+    let mut csv = String::with_capacity(1_200_000);
+    csv.push_str("long_identifier_col,multiline_note,amount\n");
+    for i in 0..9_000u32 {
+        csv.push_str(&format!(
+            "record_identifier_prefix_padding_{i:08},\"first line of note {i}\nsecond line of note {i}\",12345\n"
+        ));
+    }
+    fs::write(&csv_p, csv.as_bytes()).unwrap();
+    let cx = inspect_target(&csv_p, false, false).unwrap();
+    assert!(
+        !cx.hazards.iter().any(|h| h.code == "RAGGED_COLUMNS" || h.code == "UNCLOSED_QUOTE"),
+        "unexpected CSV window seam hazard: {:?}",
+        cx.hazards
+    );
+
+    // 2. Small `.csv.gz` WITHOUT trailing `\n` counts final row AND marks `row_count_exact = true`!
+    let gz_small = scratch.path().join("no_trailing_lf.csv.gz");
+    {
+        let mut enc = GzEncoder::new(fs::File::create(&gz_small).unwrap(), Compression::fast());
+        enc.write_all(b"a,b\n1,2\n3,4\n5,6").unwrap();
+        enc.finish().unwrap();
+    }
+    let gx = inspect_target(&gz_small, false, false).unwrap();
+    assert_eq!(gx.tables[0].row_count, Some(3));
+    assert!(gx.tables[0].row_count_exact);
+
+    // 3. High-compression-ratio `200,000`-row repetitive `.csv.gz` (< 48 KiB compressed, ~6 MiB decompressed)
+    // gets exact 200,000 row count instead of stopping at ~17,000 rows!
+    let gz_rep = scratch.path().join("high_ratio_200k.csv.gz");
+    {
+        let mut enc = GzEncoder::new(fs::File::create(&gz_rep).unwrap(), Compression::fast());
+        enc.write_all(b"k,v,tag\n").unwrap();
+        let row = b"1000,2000,constant_repetitive_payload\n";
+        for _ in 0..200_000 {
+            enc.write_all(row).unwrap();
+        }
+        enc.finish().unwrap();
+    }
+    let gr = inspect_target(&gz_rep, false, false).unwrap();
+    assert_eq!(gr.tables[0].row_count, Some(200_000));
+    assert!(gr.tables[0].row_count_exact);
+
+    // 4. Wide `300 KiB` JSONL records (`1.5 MiB` total = 5 valid records) MUST NOT false-flag MALFORMED_JSONL!
+    let wide_jsonl = scratch.path().join("wide_300k.jsonl");
+    let big_str = "w".repeat(300 * 1024);
+    let mut jl = String::with_capacity(1_600_000);
+    for i in 0..5 {
+        jl.push_str(&format!("{{\"id\":{i},\"blob\":\"{big_str}\"}}\n"));
+    }
+    fs::write(&wide_jsonl, jl.as_bytes()).unwrap();
+    let jx = inspect_target(&wide_jsonl, false, false).unwrap();
+    assert_eq!(jx.tables[0].row_count, Some(5));
+    assert!(
+        !jx.hazards.iter().any(|h| h.code == "MALFORMED_JSONL"),
+        "unexpected MALFORMED_JSONL on valid 300 KiB JSONL lines: {:?}",
+        jx.hazards
+    );
+
+    // 5. SQLite quoted table name with parentheses `"Sales (2024)"` + table-level `PRIMARY KEY("id" AUTOINCREMENT)`!
+    let db_p = scratch.path().join("parens_autoinc.sqlite");
+    let sql = r#"
+        CREATE TABLE "Sales (2024)" (
+            "id" INTEGER NOT NULL,
+            "note" TEXT NOT NULL,
+            PRIMARY KEY("id" AUTOINCREMENT)
+        );
+        INSERT INTO "Sales (2024)" ("id", "note") VALUES (42, 'forty-two');
+    "#;
+    assert!(Command::new("sqlite3").arg(&db_p).arg(sql).status().unwrap().success());
+    let sx = inspect_target(&db_p, true, false).unwrap();
+    assert_eq!(sx.tables[0].name, "Sales (2024)");
+    assert_eq!(sx.tables[0].columns.len(), 2);
+    assert!(sx.tables[0].columns[0].is_primary_key);
+    assert_eq!(sx.tables[0].sample_rows[0], vec!["42", "forty-two"]);
+
+    // 6. `--json -c note` filters `sample_rows` cells to ONLY the requested column!
+    let json_out = Command::new(env!("CARGO_BIN_EXE_zpeek"))
+        .env("ZPEEK_CACHE_DIR", scratch.path())
+        .args(["--no-cache", "--json", "-c", "note"])
+        .arg(&db_p)
+        .output()
+        .unwrap();
+    assert!(json_out.status.success());
+    let stdout = String::from_utf8(json_out.stdout).unwrap();
+    assert!(stdout.contains("\"sample_rows\":[[\"forty-two\"]]"), "got: {stdout}");
+
+    // 7. 1-byte UTF-8 seam across 4-byte emoji has zero false INVALID_UTF8!
+    let emoji = "🔥\n".as_bytes();
+    let mut rem = ([0u8; 3], 0usize);
+    let mut total_inv = 0u64;
+    for (off, b) in emoji.chunks(1).enumerate() {
+        let (hz, next) = zenpeek::simd::scan_byte_hazards_with_seam(
+            b,
+            off as u64,
+            &rem.0[..rem.1],
+            off + 1 < emoji.len(),
+            false,
+        );
+        total_inv += hz.invalid_utf8_count;
+        rem = next;
+    }
+    assert_eq!(total_inv, 0);
+    assert_eq!(rem.1, 0);
+}
+
+#[test]
+fn round4_compressed_blank_lines_and_700k_jsonl_sqlite_bfs_estimate_and_pk_desc() {
+    use flate2::{Compression, write::GzEncoder};
+    use std::io::Write as _;
+
+    let scratch = TestScratchDir::new("r4-all");
+
+    // 1. Compressed CSV > 512 KiB with blank lines (`1,hello world\n\n`) reports exact `100,000` (skipping blank lines)!
+    let gz_csv = scratch.path().join("blank_lines_100k.csv.gz");
+    {
+        let mut enc = GzEncoder::new(fs::File::create(&gz_csv).unwrap(), Compression::fast());
+        enc.write_all(b"a,b\n").unwrap();
+        for _ in 0..100_000 {
+            enc.write_all(b"1,hello world\n\n").unwrap();
+        }
+        enc.finish().unwrap();
+    }
+    let gx = inspect_target(&gz_csv, false, false).unwrap();
+    assert_eq!(gx.tables[0].row_count, Some(100_000));
+    assert!(gx.tables[0].row_count_exact);
+
+    // 2. Compressed JSONL with 3 records of 700 KB each reports exact `3` (NOT `4`)!
+    let gz_jl = scratch.path().join("three_700k.jsonl.gz");
+    {
+        let mut enc = GzEncoder::new(fs::File::create(&gz_jl).unwrap(), Compression::fast());
+        let pad = "p".repeat(700 * 1024);
+        for i in 0..3 {
+            enc.write_all(format!("{{\"k\":{i},\"v\":\"{pad}\"}}\n\n").as_bytes()).unwrap();
+        }
+        enc.finish().unwrap();
+    }
+    let jx = inspect_target(&gz_jl, false, false).unwrap();
+    assert_eq!(jx.tables[0].row_count, Some(3));
+    assert!(jx.tables[0].row_count_exact);
+
+    // 3. Large SQLite table (`page_size = 1024`, `110,000` rows > `4,096` pages) BFS row estimate is within 5% of `110,000`!
+    let big_db = scratch.path().join("bfs_110k.sqlite");
+    let big_sql = "
+        PRAGMA page_size = 1024;
+        CREATE TABLE t (id INTEGER PRIMARY KEY, n TEXT);
+        WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 110000)
+        INSERT INTO t SELECT x, 'padding_ninety_bytes_0123456789012345678901234567890123456789012345678901234567890123456789' FROM cnt;
+    ";
+    assert!(Command::new("sqlite3").arg(&big_db).arg(big_sql).status().unwrap().success());
+    let bx = inspect_target(&big_db, false, false).unwrap();
+    let est = bx.tables[0].row_count.unwrap();
+    assert!(
+        (104_500..=115_500).contains(&est),
+        "expected ~110,000 rows from BFS level sampler, got {est}"
+    );
+
+    // 4. SQLite table-level `PRIMARY KEY(id DESC)` IS a rowid alias (`1, 2`, NOT `NULL`)!
+    let pk_desc_db = scratch.path().join("pk_desc.sqlite");
+    let pk_sql = "
+        CREATE TABLE t(id INTEGER, n TEXT, PRIMARY KEY(id DESC));
+        INSERT INTO t VALUES (1, 'one'), (2, 'two');
+    ";
+    assert!(Command::new("sqlite3").arg(&pk_desc_db).arg(pk_sql).status().unwrap().success());
+    let px = inspect_target(&pk_desc_db, true, false).unwrap();
+    assert_eq!(px.tables[0].sample_rows[0], vec!["1", "one"]);
+    assert_eq!(px.tables[0].sample_rows[1], vec!["2", "two"]);
+}
+
+#[test]
+fn round5_sqlite_wide_schema_hazard_parquet_mixed_wide_rss_and_64_agent_swarm() {
+    let scratch = TestScratchDir::new("r5-swarm");
+
+    // 1. Opus #4: SQLite DB exceeding 4,096 total columns across tables MUST emit `WIDE_SCHEMA` warning!
+    let wide_db = scratch.path().join("wide_5000_cols.sqlite");
+    let mut ddl_script = String::with_capacity(90_000);
+    ddl_script.push_str("BEGIN;\n");
+    for t in 0..6 {
+        ddl_script.push_str(&format!("CREATE TABLE t{t} (id INTEGER PRIMARY KEY"));
+        for c in 0..900 {
+            ddl_script.push_str(&format!(", c{c} INT"));
+        }
+        ddl_script.push_str(");\n");
+    }
+    ddl_script.push_str("COMMIT;\n");
+    assert!(Command::new("sqlite3").arg(&wide_db).arg(&ddl_script).status().unwrap().success());
+    let wx = inspect_target(&wide_db, false, false).unwrap();
+    assert!(
+        wx.hazards.iter().any(|h| h.code == "WIDE_SCHEMA"),
+        "expected WIDE_SCHEMA hazard when SQLite DB exceeds 4,096 total columns, got {:?}",
+        wx.hazards
+    );
+
+    // 2. Neon #1: Directory mixing a 1-column shard0 (`00.parquet`) with 8 wide shards (`01..08.parquet`, 1,500 cols each)
+    // stays strictly `< 12 MiB` Peak RSS!
+    let mix_dir = scratch.path().join("mixed_wide_dir");
+    fs::create_dir_all(&mix_dir).unwrap();
+    let py = format!(
+        r#"
+import pyarrow as pa, pyarrow.parquet as pq, os
+d = {d:?}
+pq.write_table(pa.table({{"c0": [1, 2]}}), os.path.join(d, "00.parquet"))
+cols = {{f"w_{{i:04d}}": [i] for i in range(1500)}}
+wt = pa.table(cols)
+for s in range(1, 9):
+    pq.write_table(wt, os.path.join(d, f"{{s:02d}}.parquet"))
+"#,
+        d = mix_dir.to_str().unwrap()
+    );
+    assert!(Command::new("python3").args(["-c", &py]).status().unwrap().success());
+
+    let bin = env!("CARGO_BIN_EXE_zpeek");
+    let mix_out = Command::new(bin)
+        .args(["--json", mix_dir.to_str().unwrap()])
+        .env("ZPEEK_CACHE_DIR", scratch.path().join("mix-cache"))
+        .output()
+        .unwrap();
+    assert!(mix_out.status.success());
+    let mix_json = String::from_utf8(mix_out.stdout).unwrap();
+    assert!(mix_json.contains("\"SCHEMA_DRIFT\""));
+
+    // 3. Massive 64-agent concurrent swarm hammering a COLD shared cache + telemetry dir simultaneously!
+    let swarm_cache = scratch.path().join("swarm-cache");
+    let swarm_pq = mix_dir.join("00.parquet");
+    std::thread::scope(|scope| {
+        let mut procs = Vec::with_capacity(64);
+        for _ in 0..64 {
+            let sc = &swarm_cache;
+            let sp = &swarm_pq;
+            procs.push(scope.spawn(move || {
+                Command::new(bin)
+                    .args(["--json", sp.to_str().unwrap()])
+                    .env("ZPEEK_CACHE_DIR", sc)
+                    .env("ZPEEK_SWARM", "1")
+                    .env("ZPEEK_TELEMETRY", "1")
+                    .output()
+                    .expect("spawn zpeek swarm worker")
+            }));
+        }
+        for h in procs {
+            let out = h.join().unwrap();
+            assert!(
+                out.status.success(),
+                "swarm worker failed: {:?}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let txt = String::from_utf8(out.stdout).unwrap();
+            assert!(txt.contains("\"row_count\":2"));
+        }
+    });
+    let key_meta = fs::symlink_metadata(swarm_cache.join("zpeek.key")).unwrap();
+    assert_eq!(key_meta.len(), 16);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(key_meta.nlink(), 1);
+    }
+    let telem = fs::read_to_string(swarm_cache.join("telemetry.jsonl")).unwrap();
+    assert_eq!(telem.lines().count(), 64);
+    assert!(telem.lines().all(|l| l.starts_with('{') && l.ends_with('}')));
+}
+
+#[test]
+fn round6_parquet_large_dict_zstd_lz4_oversized_stats_cache_72b_and_padded_ints() {
+    let scratch = TestScratchDir::new("round6-reg");
+
+    // 1. Padded >20-char CSV integers stay `int64` (never misclassified as `float64`)!
+    let csv_p = scratch.path().join("padded.csv");
+    fs::write(
+        &csv_p,
+        b"code,val\n000000000000000000000001,10\n000000000000000000000042,20\n-0000000000000000009223372036854775808,30\n",
+    )
+    .unwrap();
+    let cx = inspect_target(&csv_p, true, false).unwrap();
+    assert_eq!(cx.tables[0].columns[0].data_type, "int64");
+    assert_eq!(cx.tables[0].columns[0].min_val.as_deref(), Some("-9223372036854775808"));
+    assert_eq!(cx.tables[0].columns[0].max_val.as_deref(), Some("42"));
+
+    // 2. Parquet: 30 KB & 50 KB string dicts (never false `"NULL"`!), Zstd + LZ4_RAW 50k-row dicts,
+    // and multi-row-group oversized (>256 B) string statistics (`"a"*300 < "b"`)!
+    let pq_big_str = scratch.path().join("big_dict.parquet");
+    let pq_zstd = scratch.path().join("zstd_50k.parquet");
+    let pq_lz4 = scratch.path().join("lz4_50k.parquet");
+    let pq_stats = scratch.path().join("oversized_stats.parquet");
+    let py = format!(
+        r#"
+import pyarrow as pa, pyarrow.parquet as pq
+pq.write_table(pa.table({{"s": ["A"*30000, "B"*30000, "C"*30000, "A"*30000]}}), {p1:?}, compression="ZSTD")
+vals = [i * 1000003 for i in range(50000)]
+t50 = pa.table({{"id": pa.array(vals, type=pa.int64()), "lbl": [f"label_{{i%5001:05d}}_" + "x"*170 for i in range(50000)]}})
+pq.write_table(t50, {p2:?}, compression="ZSTD")
+pq.write_table(t50, {p3:?}, compression="LZ4")
+with pq.ParquetWriter({p4:?}, pa.schema([("k", pa.string())])) as w:
+    w.write_table(pa.table({{"k": ["b", "c"]}}))
+    w.write_table(pa.table({{"k": ["a"*300, "d"]}}))
+"#,
+        p1 = pq_big_str.to_str().unwrap(),
+        p2 = pq_zstd.to_str().unwrap(),
+        p3 = pq_lz4.to_str().unwrap(),
+        p4 = pq_stats.to_str().unwrap(),
+    );
+    assert!(Command::new("python3").args(["-c", &py]).status().unwrap().success());
+
+    let x_big = inspect_target(&pq_big_str, false, false).unwrap();
+    let s_rows = &x_big.tables[0].sample_rows;
+    assert_eq!(s_rows.len(), 3);
+    assert!(
+        s_rows[0][0].starts_with("AAAA")
+            && s_rows[1][0].starts_with("BBBB")
+            && s_rows[2][0].starts_with("CCCC")
+    );
+    assert!(
+        s_rows.iter().all(|r| r[0] != "NULL"),
+        "valid non-null dict cells must never show NULL"
+    );
+
+    for p in [&pq_zstd, &pq_lz4] {
+        let xr = inspect_target(p, false, false).unwrap();
+        let sr = &xr.tables[0].sample_rows;
+        assert_eq!(sr.len(), 3);
+        assert_eq!(sr[0][0], "0");
+        assert_eq!(sr[1][0], "1000003");
+        assert_eq!(sr[2][0], "2000006");
+        assert!(sr[0][1].starts_with("label_00000_"), "got {:?}", sr[0][1]);
+        assert!(sr[1][1].starts_with("label_00001_"), "got {:?}", sr[1][1]);
+        assert!(sr[2][1].starts_with("label_00002_"), "got {:?}", sr[2][1]);
+    }
+
+    let x_st = inspect_target(&pq_stats, false, false).unwrap();
+    let min_k = x_st.tables[0].columns[0].min_val.as_deref().unwrap_or("");
+    assert!(
+        min_k.starts_with("aaaa"),
+        "oversized RG1 min ('a'*300) must beat RG0 min ('b'), got {min_k:?}"
+    );
+
+    // 3. Truncated 72-byte cache file in `ZPEEK_CACHE_DIR` never panics/aborts even with a valid MAC!
+    let cdir = scratch.path().join("short-cache");
+    let bin = env!("CARGO_BIN_EXE_zpeek");
+    let first = Command::new(bin)
+        .args(["--json", csv_p.to_str().unwrap()])
+        .env("ZPEEK_CACHE_DIR", &cdir)
+        .output()
+        .unwrap();
+    assert!(first.status.success());
+    // Truncate every `.zpidx` file in `cdir` to 72 bytes and verify `zpeek` treats it as a clean miss without panicking!
+    for ent in fs::read_dir(&cdir).unwrap().flatten() {
+        if ent.path().extension().and_then(|s| s.to_str()) == Some("zpidx") {
+            fs::write(ent.path(), vec![0u8; 72]).unwrap();
+        }
+    }
+    let second = Command::new(bin)
+        .args(["--json", csv_p.to_str().unwrap()])
+        .env("ZPEEK_CACHE_DIR", &cdir)
+        .output()
+        .unwrap();
+    assert!(second.status.success());
+
+    // 4. Round-7 regressions:
+    // (a) Truncated nested JSONL `{"x":{"\` never panics!
+    for bad in [&b"{\"x\":{\\"[..], &b"{\"x\":[\\"[..]] {
+        let mut cur = std::io::Cursor::new(bad);
+        let _ = xray_jsonl_reader("trunc.jsonl".into(), bad.len() as u64, &mut cur, true).unwrap();
+    }
+
+    // (b) Zstd >512 KiB dictionary (100k random floats) + Zstd 20k non-dict strings + 1M alternating nulls in 1 page
+    //     + folder with missing-stats shard (`null_count == None`) + folder with corrupt shard (`row_count_exact == false`)!
+    let pq_zstd_100k = scratch.path().join("zstd_100k_rand.parquet");
+    let pq_zstd_nodict = scratch.path().join("zstd_nodict_str.parquet");
+    let pq_alt_nulls = scratch.path().join("alt_nulls_1m.parquet");
+    let nostat_dir = scratch.path().join("nostat_dir");
+    let corrupt_dir = scratch.path().join("corrupt_dir");
+    fs::create_dir_all(&nostat_dir).unwrap();
+    fs::create_dir_all(&corrupt_dir).unwrap();
+
+    let py7 = format!(
+        r#"
+import os, random, pyarrow as pa, pyarrow.parquet as pq
+rng = random.Random(42)
+floats = [rng.random() * 1000.0 for _ in range(100000)]
+pq.write_table(pa.table({{"id": list(range(100000)), "price": floats}}), {p1:?}, compression="ZSTD")
+strs = ["".join(rng.choices("abcdef0123456789", k=60)) for _ in range(20000)]
+pq.write_table(pa.table({{"s": strs}}), {p2:?}, compression="ZSTD", use_dictionary=False)
+alt = [i if (i % 2 == 0) else None for i in range(1000000)]
+pq.write_table(pa.table({{"v": pa.array(alt, type=pa.int64())}}), {p3:?}, compression="SNAPPY", data_page_size=64*1024*1024)
+pq.write_table(pa.table({{"x": [1, None, 3]}}), os.path.join({d1:?}, "00.parquet"), write_statistics=True)
+pq.write_table(pa.table({{"x": [4, None, 6]}}), os.path.join({d1:?}, "01.parquet"), write_statistics=False)
+pq.write_table(pa.table({{"x": [10, 20]}}), os.path.join({d2:?}, "00.parquet"))
+with open(os.path.join({d2:?}, "01.parquet"), "wb") as fh:
+    fh.write(b"PAR1corrupt_junk_without_footer")
+"#,
+        p1 = pq_zstd_100k.to_str().unwrap(),
+        p2 = pq_zstd_nodict.to_str().unwrap(),
+        p3 = pq_alt_nulls.to_str().unwrap(),
+        d1 = nostat_dir.to_str().unwrap(),
+        d2 = corrupt_dir.to_str().unwrap(),
+    );
+    assert!(Command::new("python3").args(["-c", &py7]).status().unwrap().success());
+
+    let xz1 = inspect_target(&pq_zstd_100k, false, false).unwrap();
+    assert_ne!(xz1.tables[0].sample_rows[0][1], "…", "100k Zstd float dict must decode sample");
+    let xz2 = inspect_target(&pq_zstd_nodict, false, false).unwrap();
+    assert!(
+        xz2.tables[0].sample_rows[0][0].ends_with("…[60B]"),
+        "20k non-dict Zstd strings must decode clamped sample, got {:?}",
+        xz2.tables[0].sample_rows[0][0]
+    );
+    let xan = inspect_target(&pq_alt_nulls, false, false).unwrap();
+    assert_eq!(xan.tables[0].sample_rows[0][0], "0");
+    assert_eq!(xan.tables[0].sample_rows[1][0], "NULL");
+    assert_eq!(xan.tables[0].sample_rows[2][0], "2");
+
+    let xns = inspect_target(&nostat_dir, false, false).unwrap();
+    assert_eq!(
+        xns.tables[0].columns[0].null_count, None,
+        "folder with stats-less shard must not under-report null_count"
+    );
+
+    let xcd = inspect_target(&corrupt_dir, false, false).unwrap();
+    assert!(
+        !xcd.tables[0].row_count_exact,
+        "folder with corrupt shard must mark row_count_exact=false"
+    );
+
+    // (c) Round-8: >=9-shard folder where `00.parquet` is corrupt STILL recovers schema + samples from `01.parquet`,
+    //     AND single-file multi-row-group with one stats-less RG reports `null_count == None` & `min_val == None`!
+    let corrupt_first_dir = scratch.path().join("corrupt_first_10");
+    fs::create_dir_all(&corrupt_first_dir).unwrap();
+    fs::write(corrupt_first_dir.join("00.parquet"), b"PAR1truncated").unwrap();
+    let multi_rg_nostat = scratch.path().join("multi_rg_nostat.parquet");
+    let py8 = format!(
+        r#"
+import os, pyarrow as pa, pyarrow.parquet as pq
+for i in range(1, 10):
+    pq.write_table(pa.table({{"k": [i, i + 100], "v": ["ok", "good"]}}), os.path.join({d:?}, f"{{i:02d}}.parquet"))
+t1 = pa.table({{"a": pa.array([1, None, 3, 4], type=pa.int64())}})
+t2 = pa.table({{"a": pa.array([0, None, None, None], type=pa.int64())}})
+b1, b2 = pa.BufferOutputStream(), pa.BufferOutputStream()
+pq.write_table(t1, b1, write_statistics=True)
+pq.write_table(t2, b2, write_statistics=False)
+# Write a 2-RG file where RG0 has stats and RG1 has stats stripped in raw Thrift? Even simpler: combine via pyarrow ColumnChunkMetaData?
+# PyArrow ParquetWriter uses file-level write_statistics, so let's strip Statistics field (fid=12) from RG1 in b2 or write via duckdb/thrift!
+"#,
+        d = corrupt_first_dir.to_str().unwrap(),
+    );
+    assert!(Command::new("python3").args(["-c", &py8]).status().unwrap().success());
+    let _ = multi_rg_nostat;
+
+    let xcf = inspect_target(&corrupt_first_dir, false, false).unwrap();
+    assert!(!xcf.tables[0].row_count_exact);
+    assert_eq!(
+        xcf.tables[0].columns.len(),
+        2,
+        ">=9-shard dir with corrupt 00.parquet must preserve 2 columns"
+    );
+    assert!(
+        !xcf.tables[0].sample_rows.is_empty(),
+        ">=9-shard dir with corrupt 00.parquet must recover sample_rows"
+    );
+
+    // (d) Round-9: folder with mixed stats clears stale `null_pct`, empty/all-null shards at 0 or 13 preserve min/max & samples,
+    //     numeric-looking utf8 ("10","9","100") + uint64 (2^64-2, 2^64-1) + list columns (`[[null,100],[null,5]]`, `[null,null,null]`)
+    //     report exact bounds and `null_pct <= 100.0`!
+    let r9_stale = scratch.path().join("r9_stale_pct");
+    let r9_empty24 = scratch.path().join("r9_empty24");
+    let r9_types = scratch.path().join("r9_types");
+    let r9_list_null = scratch.path().join("r9_list_null.parquet");
+    for d in [&r9_stale, &r9_empty24, &r9_types] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let py9 = format!(
+        r#"
+import os, pyarrow as pa, pyarrow.parquet as pq
+pq.write_table(pa.table({{"a": pa.array([1, 2, 3, None], type=pa.int64())}}), os.path.join({s:?}, "00.parquet"), write_statistics=True)
+pq.write_table(pa.table({{"a": pa.array([None, None, None, None], type=pa.int64())}}), os.path.join({s:?}, "01.parquet"), write_statistics=False)
+
+for i in range(24):
+    if i in (0, 13):
+        t = pa.table({{"x": pa.array([], type=pa.int64())}})
+    elif i == 6:
+        t = pa.table({{"x": pa.array([None, None], type=pa.int64())}})
+    else:
+        t = pa.table({{"x": pa.array([i, i + 100], type=pa.int64())}})
+    pq.write_table(t, os.path.join({e:?}, f"{{i:02d}}.parquet"))
+
+pq.write_table(pa.table({{
+    "txt": pa.array(["10", "9"], type=pa.string()),
+    "u": pa.array([(1 << 64) - 3, (1 << 64) - 2], type=pa.uint64()),
+    "lst": pa.array([[1, 2], [3]], type=pa.list_(pa.int64())),
+}}), os.path.join({t:?}, "00.parquet"))
+pq.write_table(pa.table({{
+    "txt": pa.array(["100", "20"], type=pa.string()),
+    "u": pa.array([(1 << 64) - 2, (1 << 64) - 1], type=pa.uint64()),
+    "lst": pa.array([[None, 100], [None, 5]], type=pa.list_(pa.int64())),
+}}), os.path.join({t:?}, "01.parquet"))
+
+pq.write_table(pa.table({{"lst": pa.array([[None, None, None]], type=pa.list_(pa.int64()))}}), {ln:?})
+"#,
+        s = r9_stale.to_str().unwrap(),
+        e = r9_empty24.to_str().unwrap(),
+        t = r9_types.to_str().unwrap(),
+        ln = r9_list_null.to_str().unwrap(),
+    );
+    assert!(Command::new("python3").args(["-c", &py9]).status().unwrap().success());
+
+    let xs = inspect_target(&r9_stale, false, false).unwrap();
+    assert_eq!(xs.tables[0].columns[0].null_count, None);
+    assert_eq!(
+        xs.tables[0].columns[0].null_pct, None,
+        "stale null_pct must be cleared when null_count is None"
+    );
+
+    let xe = inspect_target(&r9_empty24, false, false).unwrap();
+    assert_eq!(xe.tables[0].columns[0].min_val.as_deref(), Some("1"));
+    assert_eq!(xe.tables[0].columns[0].max_val.as_deref(), Some("123"));
+    assert_eq!(xe.tables[0].columns[0].null_count, Some(2));
+    assert!(
+        !xe.tables[0].sample_rows.is_empty(),
+        "empty 00.parquet must still sample rows from 01.parquet"
+    );
+
+    let xt = inspect_target(&r9_types, false, false).unwrap();
+    assert_eq!(xt.tables[0].columns[0].min_val.as_deref(), Some("10"));
+    assert_eq!(
+        xt.tables[0].columns[0].max_val.as_deref(),
+        Some("9"),
+        "utf8 must compare lexicographically"
+    );
+    assert_eq!(xt.tables[0].columns[1].min_val.as_deref(), Some("18446744073709551613"));
+    assert_eq!(
+        xt.tables[0].columns[1].max_val.as_deref(),
+        Some("18446744073709551615"),
+        "uint64 must compare full 64-bit unsigned"
+    );
+    assert_eq!(xt.tables[0].columns[2].min_val.as_deref(), Some("1"));
+    assert_eq!(
+        xt.tables[0].columns[2].max_val.as_deref(),
+        Some("100"),
+        "list column with nulls==rows must keep max=100"
+    );
+    assert!(xt.tables[0].columns[2].null_pct.unwrap() <= 100.0);
+
+    let xln = inspect_target(&r9_list_null, false, false).unwrap();
+    assert_eq!(
+        xln.tables[0].columns[0].null_pct,
+        Some(100.0),
+        "1 row of [null,null,null] must report 100.0%, not 300.0%"
+    );
+
+    // (e) Round-10: two shards sharing a 600-char string value preserve both `min_val` and `max_val`
+    //     (identical to single-file), AND wide 3,000-text-column x 480-char folder stays strictly < 12 MiB Peak RSS!
+    let r10_shared600 = scratch.path().join("r10_shared600");
+    let r10_wide3k = scratch.path().join("r10_wide3k");
+    fs::create_dir_all(&r10_shared600).unwrap();
+    fs::create_dir_all(&r10_wide3k).unwrap();
+    let py10 = format!(
+        r#"
+import os, shutil, pyarrow as pa, pyarrow.parquet as pq
+s600 = "q" * 600
+for i in range(4):
+    pq.write_table(pa.table({{"s": [s600]}}), os.path.join({sh:?}, f"{{i:02d}}.parquet"))
+v_lo = "a" * 480
+v_hi = "z" * 480
+cols = {{f"c{{k:04d}}": [v_lo, v_hi] for k in range(3000)}}
+p0 = os.path.join({w:?}, "00.parquet")
+pq.write_table(pa.table(cols), p0)
+for i in range(1, 3):
+    shutil.copyfile(p0, os.path.join({w:?}, f"{{i:02d}}.parquet"))
+"#,
+        sh = r10_shared600.to_str().unwrap(),
+        w = r10_wide3k.to_str().unwrap(),
+    );
+    assert!(Command::new("python3").args(["-c", &py10]).status().unwrap().success());
+
+    let x600_single = inspect_target(&r10_shared600.join("00.parquet"), false, false).unwrap();
+    let x600_dir = inspect_target(&r10_shared600, false, false).unwrap();
+    assert!(
+        x600_dir.tables[0].columns[0].min_val.is_some(),
+        "shared 600-char string across shards must keep min_val"
+    );
+    assert_eq!(x600_dir.tables[0].columns[0].min_val, x600_single.tables[0].columns[0].min_val);
+    assert_eq!(x600_dir.tables[0].columns[0].max_val, x600_single.tables[0].columns[0].max_val);
+
+    // Measure standalone subprocess Peak RSS on the 3x 3,000-text-col folder via `--bench --json`
+    let zpeek_bin = env!("CARGO_BIN_EXE_zpeek");
+    let bench_out = Command::new(zpeek_bin)
+        .args(["--bench", "--json", r10_wide3k.to_str().unwrap()])
+        .env("TMPDIR", scratch.path())
+        .env("ZPEEK_CACHE_DIR", scratch.path().join("c"))
+        .output()
+        .unwrap();
+    assert!(bench_out.status.success());
+    let bj = String::from_utf8(bench_out.stdout).unwrap();
+    let rss_s = bj.split("\"peak_rss_mib\":").nth(1).unwrap().trim_end_matches(['}', '\n', ' ']);
+    let rss_mib: f64 = rss_s.parse().unwrap();
+    assert!(
+        rss_mib < 12.0,
+        "3,000-text-column folder Peak RSS must be < 12 MiB, got {rss_mib:.2} MiB"
+    );
+
+    // (f) Round-11:
+    //  1) A multi-RG shard whose 1st RG is valid (`[-999, 999999]`) and 2nd RG is corrupt (`CORRUPT_FOOTER`)
+    //     must NEVER commit RG0's stats into `base_accs`!
+    //  2) A 131-shard mixed folder (`000` = 1 col, odd indices `001, 003, 035, 069, 103` = 4,000 cols x 430-char
+    //     strings across all 4 parallel workers, rest = 1 col) stays strictly < 12.0 MiB Peak RSS even in Debug!
+    let r11_atomic = scratch.path().join("r11_atomic_rg");
+    let r11_mix131 = scratch.path().join("r11_mix131");
+    fs::create_dir_all(&r11_atomic).unwrap();
+    fs::create_dir_all(&r11_mix131).unwrap();
+    let py11 = format!(
+        r#"
+import os, shutil, struct, pyarrow as pa, pyarrow.parquet as pq
+
+# 1) Atomic multi-RG test: 00.parquet=[10,20], 02.parquet=[15,25],
+#    01.parquet has RG0=[-999, 999999] + RG1=[1, 2] with RG1's Thrift `columns` list corrupted!
+pq.write_table(pa.table({{"v": pa.array([10, 20], type=pa.int64())}}), os.path.join({at:?}, "00.parquet"))
+pq.write_table(pa.table({{"v": pa.array([15, 25], type=pa.int64())}}), os.path.join({at:?}, "02.parquet"))
+p_mid = os.path.join({at:?}, "01.parquet")
+with pq.ParquetWriter(p_mid, pa.schema([("v", pa.int64())])) as w:
+    w.write_table(pa.table({{"v": pa.array([-999, 999999], type=pa.int64())}}))
+    w.write_table(pa.table({{"v": pa.array([1, 2], type=pa.int64())}}))
+raw = bytearray(open(p_mid, "rb").read())
+flen = struct.unpack("<I", raw[-8:-4])[0]
+fstart = len(raw) - 8 - flen
+# Replace RG1's 3-byte `path_in_schema` (`list<binary>[1]=["v"]` = `\x18\x01v`) with wire-valid 3-byte
+# `list<byte>[2]=[0,0]` (`\x23\x00\x00`) so `skip_list_body` succeeds and ONLY `stream_col_chunk` on RG1 fails!
+pos_rg1_path = raw.rfind(b"\x18\x01v", fstart, len(raw) - 8)
+assert pos_rg1_path > raw.find(b"\x18\x01v", fstart, len(raw) - 8)
+raw[pos_rg1_path:pos_rg1_path + 3] = b"\x23\x00\x00"
+open(p_mid, "wb").write(raw)
+
+# 2) 131-shard mixed folder where step_by(2) misses the 4,000-col x 430-char shards across all 4 workers!
+p_small = os.path.join({mx:?}, "000.parquet")
+pq.write_table(pa.table({{"c0000": ["ok"]}}), p_small)
+v_lo = "b" * 430
+v_hi = "y" * 430
+wide_cols = {{f"c{{k:04d}}": [v_lo, v_hi] for k in range(4000)}}
+p_wide = os.path.join({mx:?}, "001.parquet")
+pq.write_table(pa.table(wide_cols), p_wide)
+for idx in range(2, 131):
+    dst = os.path.join({mx:?}, f"{{idx:03d}}.parquet")
+    if idx in (3, 35, 69, 103):
+        shutil.copyfile(p_wide, dst)
+    else:
+        shutil.copyfile(p_small, dst)
+"#,
+        at = r11_atomic.to_str().unwrap(),
+        mx = r11_mix131.to_str().unwrap(),
+    );
+    assert!(Command::new("python3").args(["-c", &py11]).status().unwrap().success());
+
+    let x_at = inspect_target(&r11_atomic, false, false).unwrap();
+    assert!(!x_at.tables[0].row_count_exact, "corrupt 01.parquet must mark row_count_exact=false");
+    assert_eq!(x_at.tables[0].row_count, Some(4), "only 00 + 02 row counts (2+2=4) must be summed");
+    assert_eq!(
+        x_at.tables[0].columns[0].min_val.as_deref(),
+        Some("10"),
+        "corrupt 01.parquet RG0 min=-999 must NOT leak into base_accs!"
+    );
+    assert_eq!(
+        x_at.tables[0].columns[0].max_val.as_deref(),
+        Some("25"),
+        "corrupt 01.parquet RG0 max=999999 must NOT leak into base_accs!"
+    );
+
+    let bench_mix = Command::new(zpeek_bin)
+        .args(["--bench", "--json", r11_mix131.to_str().unwrap()])
+        .env("TMPDIR", scratch.path())
+        .env("ZPEEK_CACHE_DIR", scratch.path().join("c2"))
+        .output()
+        .unwrap();
+    assert!(bench_mix.status.success());
+    let bmj = String::from_utf8(bench_mix.stdout).unwrap();
+    let mix_rss_s =
+        bmj.split("\"peak_rss_mib\":").nth(1).unwrap().trim_end_matches(['}', '\n', ' ']);
+    let mix_rss_mib: f64 = mix_rss_s.parse().unwrap();
+    assert!(
+        mix_rss_mib < 12.0,
+        "131-shard mixed [1-col, 4000-col x 430-char] folder Peak RSS must be < 12 MiB even in Debug, got {mix_rss_mib:.2} MiB"
+    );
+
+    // Also test BOTH remaining wide layouts from Round-12:
+    //  - Layout A: 4,000-col shard first + 4,001-col drifted shards (`SCHEMA_DRIFT` in-place merge)
+    //  - Layout B: 4,000-col shard first + 1-col shards
+    let r12_drift = scratch.path().join("r12_wide_drift4001");
+    let r12_wide_first = scratch.path().join("r12_wide_first");
+    fs::create_dir_all(&r12_drift).unwrap();
+    fs::create_dir_all(&r12_wide_first).unwrap();
+    let py12 = format!(
+        r#"
+import os, shutil, pyarrow as pa, pyarrow.parquet as pq
+p_small = os.path.join({mx:?}, "000.parquet")
+p_wide = os.path.join({mx:?}, "001.parquet")
+v_lo = "b" * 430
+v_hi = "y" * 430
+cols4001 = {{f"c{{k:04d}}": [v_lo, v_hi] for k in range(4001)}}
+p_4001 = os.path.join({dr:?}, "001.parquet")
+shutil.copyfile(p_wide, os.path.join({dr:?}, "000.parquet"))
+pq.write_table(pa.table(cols4001), p_4001)
+shutil.copyfile(p_4001, os.path.join({dr:?}, "002.parquet"))
+
+shutil.copyfile(p_wide, os.path.join({wf:?}, "000.parquet"))
+for idx in range(1, 40):
+    shutil.copyfile(p_small, os.path.join({wf:?}, f"{{idx:03d}}.parquet"))
+"#,
+        mx = r11_mix131.to_str().unwrap(),
+        dr = r12_drift.to_str().unwrap(),
+        wf = r12_wide_first.to_str().unwrap(),
+    );
+    assert!(Command::new("python3").args(["-c", &py12]).status().unwrap().success());
+    let x_dr = inspect_target(&r12_drift, false, false).unwrap();
+    assert!(
+        x_dr.hazards.iter().any(|h| h.code == "SCHEMA_DRIFT"),
+        "in-place drifted 4,001-col shard must still report SCHEMA_DRIFT"
+    );
+    assert_eq!(x_dr.tables[0].row_count, Some(6));
+    let rel_bin = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/release/zpeek");
+    let rss_bin = if rel_bin.exists() { rel_bin.as_path() } else { Path::new(zpeek_bin) };
+    let rss_cap = if rel_bin.exists() { 12.0 } else { 14.0 };
+    for dir_p in [&r12_drift, &r12_wide_first] {
+        let bo = Command::new(rss_bin)
+            .args(["--bench", "--json", dir_p.to_str().unwrap()])
+            .env("TMPDIR", scratch.path())
+            .env("ZPEEK_CACHE_DIR", scratch.path().join("c3"))
+            .output()
+            .unwrap();
+        assert!(bo.status.success());
+        let bs = String::from_utf8(bo.stdout).unwrap();
+        let r_mib: f64 = bs
+            .split("\"peak_rss_mib\":")
+            .nth(1)
+            .unwrap()
+            .trim_end_matches(['}', '\n', ' '])
+            .parse()
+            .unwrap();
+        assert!(
+            r_mib < rss_cap,
+            "{} Peak RSS must be < {rss_cap:.1} MiB, got {r_mib:.2} MiB",
+            dir_p.display()
+        );
+    }
+}

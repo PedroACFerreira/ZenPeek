@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-label="ZenPeek: see what is inside a data file before you write the query">
+  <title>ZenPeek: see what is inside a data file before you write the query</title>
+  <rect width="1280" height="640" fill="#111214"/>
+  <g transform="translate(80 68) scale(2.25)">
+    <path fill="#E6EDF3" d="M2 2H30V6L10 26H30V30H2V26L22 6H2Z"/>
+    <rect x="2" y="9" width="2.6" height="11" fill="#E6EDF3"/>
+    <rect x="6" y="9" width="2.6" height="7" fill="#E6EDF3"/>
+    <rect x="10" y="9" width="2.6" height="3" fill="#E6EDF3"/>
+    <circle cx="24.6" cy="18.6" r="3.6" fill="none" stroke="#B8F23A" stroke-width="2.4"/>
+  </g>
+  <text x="172" y="124" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="58" font-weight="700" fill="#E6EDF3" letter-spacing="-1.6">ZenPeek</text>
+  <text x="1200" y="120" font-family="JetBrains Mono, ui-monospace, monospace" font-size="28" font-weight="400" fill="#9198A1" text-anchor="end">zpeek</text>
+  <text x="80" y="246" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="68" font-weight="700" fill="#E6EDF3" letter-spacing="-2">See what is inside a data file</text>
+  <text x="80" y="322" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="68" font-weight="700" fill="#9198A1" letter-spacing="-2">before you write the query.</text>
+  <rect x="80" y="378" width="360" height="150" rx="10" fill="#171A1E" stroke="#282D34"/>
+  <text x="104" y="434" font-family="JetBrains Mono, ui-monospace, monospace" font-size="42" font-weight="700" fill="#B8F23A" letter-spacing="-1">1.85 ms</text>
+  <text x="104" y="472" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="21" font-weight="600" fill="#E6EDF3">200-shard Parquet lake</text>
+  <text x="104" y="502" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="19" font-weight="400" fill="#9198A1">up to 168x faster than PyArrow</text>
+  <rect x="460" y="378" width="360" height="150" rx="10" fill="#171A1E" stroke="#282D34"/>
+  <text x="484" y="434" font-family="JetBrains Mono, ui-monospace, monospace" font-size="42" font-weight="700" fill="#B8F23A" letter-spacing="-1">0.71 ms</text>
+  <text x="484" y="472" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="21" font-weight="600" fill="#E6EDF3">1M-row Parquet file</text>
+  <text x="484" y="502" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="19" font-weight="400" fill="#9198A1">up to 40x faster than DuckDB</text>
+  <rect x="840" y="378" width="360" height="150" rx="10" fill="#171A1E" stroke="#282D34"/>
+  <text x="864" y="434" font-family="JetBrains Mono, ui-monospace, monospace" font-size="42" font-weight="700" fill="#B8F23A" letter-spacing="-1">3.74 MiB</text>
+  <text x="864" y="472" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="21" font-weight="600" fill="#E6EDF3">512 MiB CSV, full pass</text>
+  <text x="864" y="502" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="19" font-weight="400" fill="#9198A1">up to 135x less RAM than DuckDB</text>
+  <text x="80" y="584" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="24" font-weight="400" fill="#9198A1">Parquet, SQLite, DuckDB, Arrow, CSV, JSONL. No PDFs, no Office files, on purpose.</text>
+</svg>

@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="260" viewBox="0 0 760 260" role="img" aria-label="How zpeek works: a 16 KiB pread probe, then a Thrift footer, B-tree or PCLMULQDQ parser, then 10+ pipeline hazard guards, then a compact schema with 3 clamped samples">
+  <title>How zpeek works: a 16 KiB pread probe, then a Thrift footer, B-tree or PCLMULQDQ parser, then 10+ pipeline hazard guards, then a compact schema with 3 clamped samples</title>
+  <rect x="0.5" y="0.5" width="759" height="259" rx="10" fill="#F5F4EE" stroke="#D8D5CA"/>
+  <rect x="28" y="28" width="158" height="126" rx="8" fill="#ECEAE1" stroke="#D8D5CA"/>
+  <text x="42" y="52" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12" font-weight="700" fill="#1E6B24">1</text>
+  <text x="42" y="73" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="14" font-weight="700" fill="#141615">16 KiB pread probe</text>
+  <text x="42" y="97" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#565E66">Check magic bytes,</text>
+  <text x="42" y="115" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#565E66">then read the tail.</text>
+  <text x="42" y="133" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#565E66">No mmap, no locks.</text>
+  <path d="M191 91H204M199 86L204 91L199 96" fill="none" stroke="#565E66" stroke-width="1.5"/>
+  <rect x="210" y="28" width="158" height="126" rx="8" fill="#ECEAE1" stroke="#D8D5CA"/>
+  <text x="224" y="52" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12" font-weight="700" fill="#1E6B24">2</text>
+  <text x="224" y="73" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="14" font-weight="700" fill="#141615">Native parser</text>
+  <text x="224" y="97" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.5" font-weight="400" fill="#565E66">Thrift footer</text>
+  <text x="224" y="115" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.5" font-weight="400" fill="#565E66">SQLite B-tree</text>
+  <text x="224" y="133" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.5" font-weight="400" fill="#565E66">PCLMULQDQ quotes</text>
+  <path d="M373 91H386M381 86L386 91L381 96" fill="none" stroke="#565E66" stroke-width="1.5"/>
+  <rect x="392" y="28" width="158" height="126" rx="8" fill="#ECEAE1" stroke="#D8D5CA"/>
+  <text x="406" y="52" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12" font-weight="700" fill="#1E6B24">3</text>
+  <text x="406" y="73" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="14" font-weight="700" fill="#141615">10+ hazard guards</text>
+  <text x="406" y="97" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.5" font-weight="400" fill="#565E66">SCHEMA_DRIFT</text>
+  <text x="406" y="115" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.5" font-weight="400" fill="#565E66">RAGGED_COLUMNS</text>
+  <text x="406" y="133" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.5" font-weight="400" fill="#565E66">TRUNCATED_TRAILER</text>
+  <path d="M555 91H568M563 86L568 91L563 96" fill="none" stroke="#565E66" stroke-width="1.5"/>
+  <rect x="574" y="28" width="158" height="126" rx="8" fill="#ECEAE1" stroke="#1E6B24"/>
+  <text x="588" y="52" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12" font-weight="700" fill="#1E6B24">4</text>
+  <text x="588" y="73" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="14" font-weight="700" fill="#141615">One compact card</text>
+  <text x="588" y="97" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#565E66">Schema and stats</text>
+  <text x="588" y="115" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#565E66">3 clamped samples</text>
+  <text x="588" y="133" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#565E66">Text or JSON</text>
+  <text x="28" y="187" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="12.5" font-weight="700" fill="#141615">What gets read from a Parquet file</text>
+  <rect x="28" y="198" width="704" height="18" rx="3" fill="#ECEAE1" stroke="#D8D5CA"/>
+  <rect x="28" y="198" width="10" height="18" rx="2" fill="#1E6B24"/>
+  <rect x="50" y="198" width="26" height="18" fill="#1E6B24"/>
+  <rect x="694" y="198" width="38" height="18" rx="2" fill="#1E6B24"/>
+  <text x="28" y="236" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="11.5" font-weight="400" fill="#565E66">magic + first page (samples)</text>
+  <text x="380" y="236" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="11.5" font-weight="400" fill="#565E66" text-anchor="middle">other row data, never read</text>
+  <text x="732" y="236" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="11.5" font-weight="400" fill="#565E66" text-anchor="end">footer (schema, rows, stats)</text>
+</svg>
