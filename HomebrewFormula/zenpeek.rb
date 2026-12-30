@@ -4,27 +4,26 @@ class Zenpeek < Formula
   version "0.1.0"
   license any_of: ["MIT", "Unlicense"]
 
-  # The all-zero checksums are placeholders. Replace them with the values in SHA256SUMS
-  # once the release is published (see .github/RELEASE-CHECKLIST.md).
+  # Official v0.1.0 release SHA-256 digests from SHA256SUMS.
   on_macos do
     on_arm do
       url "https://github.com/PedroACFerreira/ZenPeek/releases/download/v#{version}/zenpeek-#{version}-aarch64-apple-darwin.tar.gz"
-      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+      sha256 "0bcbe0bf040e8d5d3c521082f6c95ca3bd569805df7aa3cf56d28d67988007b8"
     end
     on_intel do
       url "https://github.com/PedroACFerreira/ZenPeek/releases/download/v#{version}/zenpeek-#{version}-x86_64-apple-darwin.tar.gz"
-      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+      sha256 "fe1f43658957f3ae81b346a7fd9e1f81e5c9e8f6dcb798ae9fd6db330f79b31b"
     end
   end
 
   on_linux do
     on_arm do
       url "https://github.com/PedroACFerreira/ZenPeek/releases/download/v#{version}/zenpeek-#{version}-aarch64-unknown-linux-musl.tar.gz"
-      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+      sha256 "575301d55e5a19b722e3181b918a8565964d810552c505d2a907b21aad227ed5"
     end
     on_intel do
       url "https://github.com/PedroACFerreira/ZenPeek/releases/download/v#{version}/zenpeek-#{version}-x86_64-unknown-linux-musl.tar.gz"
-      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+      sha256 "2d8c920d1ca8707ae5f5c8ed1cd430c07797dc0ae711ea33dd3b7bb9a1073bf0"
     end
   end
 
