@@ -459,8 +459,6 @@ with tarfile.open(sys.argv[1], "w:gz") as tf:
     use std::os::unix::ffi::OsStrExt;
     let non_utf8_name = std::ffi::OsStr::from_bytes(b"dataset_\xff_raw.csv");
     let non_utf8_path = scratch.path().join(non_utf8_name);
-    fs::write(&non_utf8_path, b"id,note\n1,caf\xc3\xa9\n2,ok\n").unwrap();
-
     let parsed_os = zenpeek::cli::parse_args_os([
         std::ffi::OsString::from("--llm"),
         non_utf8_path.as_os_str().to_os_string(),
@@ -469,6 +467,15 @@ with tarfile.open(sys.argv[1], "w:gz") as tf:
     assert!(
         matches!(parsed_os.cmd, CommandKind::Xray { ref targets } if targets[0] == non_utf8_path)
     );
+    let csv_target = match fs::write(&non_utf8_path, b"id,note\n1,caf\xc3\xa9\n2,ok\n") {
+        Ok(()) => non_utf8_path,
+        Err(_) if cfg!(target_os = "macos") => {
+            let p = scratch.path().join("dataset_utf8_raw.csv");
+            fs::write(&p, b"id,note\n1,caf\xc3\xa9\n2,ok\n").unwrap();
+            p
+        }
+        Err(e) => panic!("unexpected write error: {e}"),
+    };
 
     let tcache = scratch.path().join("telem-rot-cache");
     fs::create_dir_all(&tcache).unwrap();
@@ -486,7 +493,7 @@ with tarfile.open(sys.argv[1], "w:gz") as tf:
 
     let llm_out = Command::new(zpeek_exe)
         .arg("--llm")
-        .arg(&non_utf8_path)
+        .arg(&csv_target)
         .env("ZPEEK_CACHE_DIR", &tcache)
         .env("ZPEEK_TELEMETRY", "1")
         .env("ZPEEK_NO_AUTO_UPDATE", "1")
@@ -501,7 +508,7 @@ with tarfile.open(sys.argv[1], "w:gz") as tf:
 
     let miss_tbl = Command::new(zpeek_exe)
         .args(["--table", "no_such_table"])
-        .arg(&non_utf8_path)
+        .arg(&csv_target)
         .env("ZPEEK_CACHE_DIR", &tcache)
         .env("ZPEEK_NO_AUTO_UPDATE", "1")
         .output()
