@@ -1,29 +1,29 @@
 class Zenpeek < Formula
   desc "Fast schema, stats, and hazard checks for Parquet, SQLite, Arrow, CSV, and JSONL"
   homepage "https://github.com/PedroACFerreira/ZenPeek"
-  version "0.1.0"
+  version "0.1.1"
   license any_of: ["MIT", "Unlicense"]
 
-  # Official v0.1.0 release SHA-256 digests from SHA256SUMS.
+  # Official v0.1.1 release SHA-256 digests from SHA256SUMS.
   on_macos do
     on_arm do
       url "https://github.com/PedroACFerreira/ZenPeek/releases/download/v#{version}/zenpeek-#{version}-aarch64-apple-darwin.tar.gz"
-      sha256 "0bcbe0bf040e8d5d3c521082f6c95ca3bd569805df7aa3cf56d28d67988007b8"
+      sha256 "7a9575d5dca3c9622478592b39b9bf1348bc3690060b8e80e932ae8af3a87a47"
     end
     on_intel do
       url "https://github.com/PedroACFerreira/ZenPeek/releases/download/v#{version}/zenpeek-#{version}-x86_64-apple-darwin.tar.gz"
-      sha256 "fe1f43658957f3ae81b346a7fd9e1f81e5c9e8f6dcb798ae9fd6db330f79b31b"
+      sha256 "b7b557707a7606c9e65d4c1ade9df05a4357ebb908a91d64da37c94f26440089"
     end
   end
 
   on_linux do
     on_arm do
       url "https://github.com/PedroACFerreira/ZenPeek/releases/download/v#{version}/zenpeek-#{version}-aarch64-unknown-linux-musl.tar.gz"
-      sha256 "575301d55e5a19b722e3181b918a8565964d810552c505d2a907b21aad227ed5"
+      sha256 "cbe4bff0cc153820f4d47acdcbfd1f1789d081aee3aef16007f4ae5c103ceacc"
     end
     on_intel do
       url "https://github.com/PedroACFerreira/ZenPeek/releases/download/v#{version}/zenpeek-#{version}-x86_64-unknown-linux-musl.tar.gz"
-      sha256 "2d8c920d1ca8707ae5f5c8ed1cd430c07797dc0ae711ea33dd3b7bb9a1073bf0"
+      sha256 "8dfeb6a0c4e017ca296d18bc1fe2ee03109828571c4121e38a0148eef25ce8f8"
     end
   end
 
