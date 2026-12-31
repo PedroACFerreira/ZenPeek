@@ -15,11 +15,11 @@
   <rect x="80" y="378" width="360" height="150" rx="10" fill="#171A1E" stroke="#282D34"/>
   <text x="104" y="434" font-family="JetBrains Mono, ui-monospace, monospace" font-size="42" font-weight="700" fill="#B8F23A" letter-spacing="-1">1.85 ms</text>
   <text x="104" y="472" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="21" font-weight="600" fill="#E6EDF3">200-shard Parquet lake</text>
-  <text x="104" y="502" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="19" font-weight="400" fill="#9198A1">up to 168x faster than PyArrow</text>
+  <text x="104" y="502" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="19" font-weight="400" fill="#9198A1">up to 177x faster than PyArrow</text>
   <rect x="460" y="378" width="360" height="150" rx="10" fill="#171A1E" stroke="#282D34"/>
   <text x="484" y="434" font-family="JetBrains Mono, ui-monospace, monospace" font-size="42" font-weight="700" fill="#B8F23A" letter-spacing="-1">0.71 ms</text>
   <text x="484" y="472" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="21" font-weight="600" fill="#E6EDF3">1M-row Parquet file</text>
-  <text x="484" y="502" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="19" font-weight="400" fill="#9198A1">up to 40x faster than DuckDB</text>
+  <text x="484" y="502" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="19" font-weight="400" fill="#9198A1">up to 202x faster than DuckDB</text>
   <rect x="840" y="378" width="360" height="150" rx="10" fill="#171A1E" stroke="#282D34"/>
   <text x="864" y="434" font-family="JetBrains Mono, ui-monospace, monospace" font-size="42" font-weight="700" fill="#B8F23A" letter-spacing="-1">240 ms</text>
   <text x="864" y="472" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="21" font-weight="600" fill="#E6EDF3">512 MiB CSV, full pass</text>

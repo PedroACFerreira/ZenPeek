@@ -48,27 +48,33 @@ $VersionExplicit = $PSBoundParameters.ContainsKey('Version')
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
     } catch {}
 
+    function Open-SharedRead([string]$Path) {
+        $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+        for ($attempt = 0; ; $attempt++) {
+            try {
+                return [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+            } catch {
+                if ($attempt -ge 2) { throw }
+                Start-Sleep -Milliseconds 40
+            }
+        }
+    }
+
     function Test-Zpeek([string]$Path) {
-        # Stream-scan binary for help marker without loading full file into memory.
-        $needle = [Text.Encoding]::ASCII.GetBytes('zero-scan X-ray for Parquet')
-        $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        # Stream-scan binary via 1:1 Latin-1 encoding without loading full file into memory.
+        $marker = 'zero-scan X-ray for Parquet'
+        $enc = [Text.Encoding]::GetEncoding(28591)
+        $stream = Open-SharedRead $Path
         try {
             $buf = New-Object byte[] 65536
             $carry = 0
             while (($n = $stream.Read($buf, $carry, $buf.Length - $carry)) -gt 0) {
                 $total = $carry + $n
-                $lim = $total - $needle.Length
-                for ($i = 0; $i -le $lim; $i++) {
-                    if ($buf[$i] -eq $needle[0]) {
-                        $ok = $true
-                        for ($j = 1; $j -lt $needle.Length; $j++) {
-                            if ($buf[$i + $j] -ne $needle[$j]) { $ok = $false; break }
-                        }
-                        if ($ok) { return $true }
-                    }
+                if ($enc.GetString($buf, 0, $total).IndexOf($marker, [StringComparison]::Ordinal) -ge 0) {
+                    return $true
                 }
-                if ($total -gt $needle.Length) {
-                    $carry = $needle.Length - 1
+                if ($total -gt $marker.Length) {
+                    $carry = $marker.Length - 1
                     [Array]::Copy($buf, $total - $carry, $buf, 0, $carry)
                 } else {
                     $carry = $total
@@ -82,7 +88,7 @@ $VersionExplicit = $PSBoundParameters.ContainsKey('Version')
 
     function Get-Sha256Hex([string]$Path) {
         $sha = [Security.Cryptography.SHA256]::Create()
-        $stream = [IO.File]::OpenRead($Path)
+        $stream = Open-SharedRead $Path
         try {
             ([BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-', '').ToLowerInvariant()
         } finally {
@@ -91,14 +97,23 @@ $VersionExplicit = $PSBoundParameters.ContainsKey('Version')
         }
     }
 
+    function Normalize-WinPath([string]$P) {
+        if (-not $P) { return '' }
+        $t = $P.Trim().Trim('"')
+        if ($t -match '^\\\\\?\\UNC\\(.+)$') { $t = '\\' + $Matches[1] }
+        elseif ($t -match '^\\\\\?\\([A-Za-z]:[\\/].*)$') { $t = $Matches[1] }
+        return $t
+    }
+
     function Test-UnsafeWinDir([string]$Dir) {
+        $Dir = Normalize-WinPath $Dir
         if (-not $Dir -or $Dir -notmatch '^[A-Za-z]:[\\/]') { return $true }
         $full = [IO.Path]::GetFullPath($Dir).TrimEnd('\')
         if ($full.Length -le 2) { return $true }
         $afterDrive = $full.Substring(2)
         if ($afterDrive -match '^(?i)\\windows\\temp(\\|$)') { return $true }
         if ($env:SystemRoot) {
-            $sys = [IO.Path]::GetFullPath($env:SystemRoot).TrimEnd('\')
+            $sys = [IO.Path]::GetFullPath((Normalize-WinPath $env:SystemRoot)).TrimEnd('\')
             if ($full.Equals($sys, [StringComparison]::OrdinalIgnoreCase) -or
                 $full.StartsWith("$sys\", [StringComparison]::OrdinalIgnoreCase)) {
                 return $true
@@ -130,10 +145,25 @@ $VersionExplicit = $PSBoundParameters.ContainsKey('Version')
         }
     }
 
-    function Get-Release([string]$Scratch) {
-        $arch = "$env:PROCESSOR_ARCHITEW6432"
-        if (-not $arch) { $arch = "$env:PROCESSOR_ARCHITECTURE" }
-        $targets = if ($arch -eq 'ARM64') {
+    function Get-NativeWinArch {
+        $osArch = ''
+        try {
+            $osArch = [string][Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+            if ($osArch -match '^(?i)Arm64$') { return 'ARM64' }
+        } catch {}
+        try {
+            $regArch = [string](Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' -Name 'PROCESSOR_ARCHITECTURE' -ErrorAction Stop).PROCESSOR_ARCHITECTURE
+            if ($regArch) { return $regArch.ToUpperInvariant() }
+        } catch {}
+        $wow = "$env:PROCESSOR_ARCHITEW6432"
+        if ($wow) { return $wow.ToUpperInvariant() }
+        if ($osArch -match '^(?i)X64$') { return 'AMD64' }
+        if ($osArch -match '^(?i)X86$') { return 'X86' }
+        return "$env:PROCESSOR_ARCHITECTURE".ToUpperInvariant()
+    }
+
+    function Get-Release([string]$Scratch, [string]$NativeArch) {
+        $targets = if ($NativeArch -eq 'ARM64') {
             @('aarch64-pc-windows-msvc', 'x86_64-pc-windows-msvc')
         } else {
             @('x86_64-pc-windows-msvc')
@@ -145,7 +175,7 @@ $VersionExplicit = $PSBoundParameters.ContainsKey('Version')
         $want = ''
         $name = ''
         foreach ($target in $targets) {
-            $pattern = '^([0-9A-Fa-f]{64}) [ *](zenpeek-[0-9A-Za-z.+-]+-' + [regex]::Escape($target) + '\.zip)$'
+            $pattern = '^([0-9A-Fa-f]{64})\s+\*?(zenpeek-[0-9A-Za-z_.+-]+-' + [regex]::Escape($target) + '\.zip)\s*$'
             $found = @($lines | Where-Object { $_ -match $pattern })
             if ($found.Count -eq 1) {
                 $null = $found[0] -match $pattern
@@ -164,17 +194,19 @@ $VersionExplicit = $PSBoundParameters.ContainsKey('Version')
         Write-Host 'Checksum verified.'
 
         Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $out = [IO.Path]::GetFullPath((Join-Path $Scratch 'out'))
+        $outPrefix = $out.TrimEnd('\') + '\'
         $archive = [IO.Compression.ZipFile]::OpenRead($zip)
         try {
             foreach ($entry in $archive.Entries) {
-                if ($entry.FullName -match '^[\\/ ]|:|(^|[\\/])\s*\.\.\s*([\\/]|$)') {
+                if (($entry.FullName -match '^[\\/ ]|:|(^|[\\/])\s*\.\.\s*([\\/]|$)') -or
+                    (-not [IO.Path]::GetFullPath([IO.Path]::Combine($outPrefix, $entry.FullName)).StartsWith($outPrefix, [StringComparison]::OrdinalIgnoreCase))) {
                     throw "$name contains an unsafe path"
                 }
             }
         } finally {
             $archive.Dispose()
         }
-        $out = Join-Path $Scratch 'out'
         [IO.Compression.ZipFile]::ExtractToDirectory($zip, $out)
         Join-Path (Join-Path $out ([IO.Path]::GetFileNameWithoutExtension($name))) 'zpeek.exe'
     }
@@ -183,9 +215,9 @@ $VersionExplicit = $PSBoundParameters.ContainsKey('Version')
         $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
         try {
             $raw = [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
-            foreach ($item in $raw.Split(';')) {
-                $full = [Environment]::ExpandEnvironmentVariables($item.Trim().Trim('"')).TrimEnd('\')
-                if ($full -eq $Folder) { return }
+            foreach ($item in "$raw".Split(';')) {
+                $norm = Normalize-WinPath ([Environment]::ExpandEnvironmentVariables($item))
+                if ($norm -and $norm.TrimEnd('\').Equals($Folder, [StringComparison]::OrdinalIgnoreCase)) { return }
             }
             $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
             if ($key.GetValueNames() -contains 'Path') { $kind = $key.GetValueKind('Path') }
@@ -195,17 +227,24 @@ $VersionExplicit = $PSBoundParameters.ContainsKey('Version')
         } finally {
             $key.Dispose()
         }
-        [Environment]::SetEnvironmentVariable('ZPEEK_INSTALL_NOTIFY', $null, 'User')
         Write-Host "Added $Folder to your user PATH. Open a new terminal to use it everywhere."
     }
 
     if ([Environment]::OSVersion.Platform -ne 'Win32NT') { throw 'this installer is for Windows; use install.sh elsewhere' }
+    $nativeArch = Get-NativeWinArch
+    if ($nativeArch -eq 'X86' -or $nativeArch -eq 'I686') {
+        throw '32-bit x86 (i686) Windows is not supported; ZenPeek requires 64-bit Windows 10 / Server 2016 or newer (x86_64 or ARM64)'
+    }
+    if ($nativeArch -ne 'ARM64' -and $nativeArch -ne 'AMD64') {
+        throw "unsupported Windows architecture '$nativeArch' (expected AMD64 or ARM64)"
+    }
 
     if (-not $Prefix) { $Prefix = $env:ZPEEK_INSTALL_DIR }
     if (-not $Prefix) {
         if (-not $env:USERPROFILE) { throw 'USERPROFILE is not set; pass -Prefix' }
         $Prefix = Join-Path $env:USERPROFILE '.local\bin'
     }
+    $Prefix = Normalize-WinPath $Prefix
     if ($Prefix -notmatch '^[A-Za-z]:[\\/]' -or $Prefix.Substring(2) -match '[;:"<>|*?]') {
         throw "invalid -Prefix '$Prefix' (use a full path such as C:\Tools\bin)"
     }
@@ -220,6 +259,11 @@ $VersionExplicit = $PSBoundParameters.ContainsKey('Version')
             throw "$dest exists and is not zpeek, leaving it alone"
         }
     } elseif ($Uninstall) {
+        if (-not $DryRun -and (Test-Path -LiteralPath $Prefix)) {
+            Get-ChildItem -LiteralPath $Prefix -Force -ErrorAction SilentlyContinue |
+                Where-Object { -not $_.PSIsContainer -and ($_.Name -like 'zpeek.retire.*' -or $_.Name -like '.zpeek.exe.old.*' -or $_.Name -like '.zpeek.exe.retire.*') } |
+                ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+        }
         Write-Host "Nothing to remove: $dest does not exist."
         return
     }
@@ -234,7 +278,11 @@ $VersionExplicit = $PSBoundParameters.ContainsKey('Version')
         $prevNoAuto = $env:ZPEEK_NO_AUTO_UPDATE
         try {
             $env:ZPEEK_NO_AUTO_UPDATE = '1'
-            & $dest --unwire-agents | Out-Host
+            try {
+                & $dest --unwire-agents | Out-Host
+            } catch {
+                Write-Warning "note: could not remove agent skill files: $($_.Exception.Message)"
+            }
         } finally {
             if ($hadNoAuto) {
                 $env:ZPEEK_NO_AUTO_UPDATE = $prevNoAuto
@@ -242,13 +290,21 @@ $VersionExplicit = $PSBoundParameters.ContainsKey('Version')
                 Remove-Item Env:ZPEEK_NO_AUTO_UPDATE -ErrorAction SilentlyContinue
             }
         }
+        Get-ChildItem -LiteralPath $Prefix -Force -ErrorAction SilentlyContinue |
+            Where-Object { -not $_.PSIsContainer -and ($_.Name -like 'zpeek.retire.*' -or $_.Name -like '.zpeek.exe.old.*' -or $_.Name -like '.zpeek.exe.retire.*') } |
+            ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
         try {
-            Remove-Item -LiteralPath $dest -Force
+            Remove-Item -LiteralPath $dest -Force -ErrorAction Stop
         } catch {
-            $old = Join-Path $Prefix ".zpeek.exe.old.$PID"
-            Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+            $uid = [guid]::NewGuid().ToString('N')
+            $old = Join-Path $Prefix ".zpeek.exe.old.$uid"
             Move-Item -LiteralPath $dest -Destination $old -Force
             Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+        }
+        $left = @(Get-ChildItem -LiteralPath $Prefix -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notlike 'zpeek.retire.*' -and $_.Name -notlike '.zpeek.exe.old.*' -and $_.Name -notlike '.zpeek.exe.retire.*' })
+        if ($left.Count -eq 0) {
+            Remove-Item -LiteralPath $Prefix -Force -ErrorAction SilentlyContinue
         }
         Write-Host "Removed $dest. The cache in %LOCALAPPDATA%\zpeek was kept and is safe to delete."
         return
@@ -294,7 +350,7 @@ $VersionExplicit = $PSBoundParameters.ContainsKey('Version')
     $staged = Join-Path $Prefix ('.zpeek-new-' + [guid]::NewGuid().ToString('N') + '.exe')
     try {
         $null = [IO.Directory]::CreateDirectory($scratch)
-        if ($useBeside) { $source = $beside } else { $source = Get-Release $scratch }
+        if ($useBeside) { $source = $beside } else { $source = Get-Release $scratch $nativeArch }
         if (-not (Test-Path -LiteralPath $source -PathType Leaf) -or -not (Test-Zpeek $source)) {
             throw 'the download does not contain zpeek.exe'
         }
@@ -320,10 +376,10 @@ $VersionExplicit = $PSBoundParameters.ContainsKey('Version')
         }
         if ($verExit -ne 0 -or -not $banner) { throw 'zpeek.exe does not run on this computer' }
         try {
-            Move-Item -LiteralPath $staged -Destination $dest -Force
+            Move-Item -LiteralPath $staged -Destination $dest -Force -ErrorAction Stop
         } catch {
-            $old = Join-Path $Prefix ".zpeek.exe.old.$PID"
-            Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+            $oid = [guid]::NewGuid().ToString('N')
+            $old = Join-Path $Prefix ".zpeek.exe.old.$oid"
             if (Test-Path -LiteralPath $dest) {
                 Move-Item -LiteralPath $dest -Destination $old -Force
             }
@@ -336,13 +392,17 @@ $VersionExplicit = $PSBoundParameters.ContainsKey('Version')
                 Remove-Item -LiteralPath $leftover -Recurse -Force -ErrorAction SilentlyContinue
             }
         }
+        Get-ChildItem -LiteralPath $Prefix -Force -ErrorAction SilentlyContinue |
+            Where-Object { -not $_.PSIsContainer -and ($_.Name -like 'zpeek.retire.*' -or $_.Name -like '.zpeek.exe.old.*' -or $_.Name -like '.zpeek.exe.retire.*') } |
+            ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
     }
 
     Write-Host "Installed $banner to $dest"
     if (-not $NoPath) {
         Add-UserPath $Prefix
-        if (@($env:Path.Split(';') | Where-Object { $_.TrimEnd('\') -eq $Prefix }).Count -eq 0) {
-            $env:Path = "$env:Path;$Prefix"
+        $curPath = "$env:Path"
+        if (@($curPath.Split(';') | Where-Object { $_ -and (Normalize-WinPath $_).TrimEnd('\').Equals($Prefix, [StringComparison]::OrdinalIgnoreCase) }).Count -eq 0) {
+            $env:Path = if ($curPath) { "$curPath;$Prefix" } else { $Prefix }
         }
     }
     Write-Host 'Try: zpeek <file>    For coding agents: zpeek --audit-agents --fix'

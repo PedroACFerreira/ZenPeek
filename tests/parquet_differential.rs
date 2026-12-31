@@ -203,4 +203,49 @@ fn multi_rg_partial_stats_invalidates_missing_rg_but_preserves_all_null_rg() {
     assert_eq!(col_n.null_count, Some(5));
     assert_eq!(col_n.min_val.as_deref(), Some("10"));
     assert_eq!(col_n.max_val.as_deref(), Some("40"));
+
+    // RLE booleans (DataPage v2), INT96 timestamps, UUID logical type, and Delta `_delta_log` skip
+    let py_ok = Command::new("python3")
+        .args(["-c", "import pyarrow"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if py_ok {
+        let delta_dir = scratch.path().join("delta_tbl");
+        let delta_log = delta_dir.join("_delta_log");
+        fs::create_dir_all(&delta_log).unwrap();
+        let data_pq = delta_dir.join("part-00000.parquet");
+        let ckpt_pq = delta_log.join("00000000000000000010.checkpoint.parquet");
+        let py = format!(
+            r#"
+import datetime as dt, uuid, pyarrow as pa, pyarrow.parquet as pq
+u1 = uuid.UUID("12345678-1234-5678-1234-567812345678")
+u2 = uuid.UUID("87654321-4321-8765-4321-876543218765")
+tbl = pa.table({{
+    "flag": pa.array([True, False, True], type=pa.bool_()),
+    "uid": pa.array([u1.bytes, u2.bytes, u1.bytes], type=pa.uuid()),
+    "ts_naive": pa.array([dt.datetime(2026, 12, 30, 9, 30, 0)] * 3, type=pa.timestamp("ns")),
+}})
+pq.write_table(tbl, {:?}, data_page_version="2.0", use_dictionary=False)
+tbl96 = pa.table({{
+    "ts96": pa.array([dt.datetime(2026, 12, 30, 9, 30, 0)] * 2, type=pa.timestamp("ns")),
+}})
+pq.write_table(tbl96, {:?}, use_deprecated_int96_timestamps=True)
+"#,
+            data_pq.display().to_string(),
+            ckpt_pq.display().to_string(),
+        );
+        assert!(Command::new("python3").args(["-c", &py]).status().unwrap().success());
+
+        let xr_delta = inspect_target(&delta_dir, false, false).unwrap();
+        assert_eq!(xr_delta.shard_count, 1, "_delta_log checkpoint parquet must be skipped");
+        assert_eq!(xr_delta.tables[0].row_count, Some(3));
+        assert_eq!(xr_delta.tables[0].sample_rows[0][0], "true");
+        assert_eq!(xr_delta.tables[0].sample_rows[1][0], "false");
+        assert_eq!(xr_delta.tables[0].sample_rows[0][1], "12345678-1234-5678-1234-567812345678");
+        assert!(!xr_delta.tables[0].sample_rows[0][2].ends_with('Z'));
+
+        let xr_96 = inspect_target(&ckpt_pq, false, false).unwrap();
+        assert_eq!(xr_96.tables[0].row_count, Some(2));
+        assert!(xr_96.tables[0].sample_rows[0][0].starts_with("2026-12-30"));
+    }
 }

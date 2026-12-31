@@ -24,7 +24,7 @@
 
 `zpeek` is a `1.3 MiB` Rust binary that prints the schema, row count, column stats, three sample rows, and likely import problems for a data file. It reads Parquet (single files and partitioned folders), SQLite, DuckDB, Arrow / Feather, CSV / TSV / PSV, and JSONL. For most formats it reads only the footer, header, or a few small windows, so a file with millions of rows answers in about a millisecond.
 
-- **Quick on large files.** A 200-shard Parquet lake takes `1.85 ms`: up to 26x faster than DuckDB and up to 168x faster than PyArrow, in under `4 MiB` of memory.
+- **Quick on large files.** A 200-shard Parquet lake takes `1.85 ms`: up to 40x faster than DuckDB and up to 177x faster than PyArrow, in under `4 MiB` of memory.
 - **Finds problems before your import does.** It flags drifting shard schemas, rows with the wrong column count, `N/A` inside number columns, stray NUL bytes, broken UTF-8, truncated files, and more. `--hazards-only` exits with code `4` on errors, so it works as a pipeline gate.
 - **Safe on live databases.** SQLite files are read with plain positional reads, including committed rows still sitting in the `-wal` file. `zpeek` takes no locks and creates no `-shm` or `-wal` files.
 
@@ -85,11 +85,12 @@ Here is a messy CRM export (hazard separators shown as colons):
 ```text
 $ zpeek --llm crm_export.csv
 zpeek crm_export.csv  [csv | 214.2 KiB | mode:full_scan]
-hazards (5):
+hazards (6):
   ! BOM_PREFIX [warn] offset:0: UTF-8 BOM (`EF BB BF`) prefix on header row
   ! RAGGED_COLUMNS [error] line:1188: row has 7 columns vs 6 header columns
   ! RAGGED_COLUMNS [error] line:2792: row has 4 columns vs 6 header columns
   ! MIXED_CRLF [warn] line_endings: mixed CRLF (3734) and LF (467) line endings
+  ! LEADING_ZERO_ID [warn] column:postal_code: leading-zero digits in integer column `postal_code` (e.g. ZIP/account code) -- read as string to preserve leading zeros
   ! TYPE_DRIFT_SENTINEL [warn] column:seats: 131 string null sentinel(s) (e.g. `N/A`) inside numeric `int64` column
 dataset `crm_export`  (4200 rows | 6 cols)
   - account_id               int64            nulls=0 ~4109 uniq [1000 .. 5199]
@@ -112,18 +113,18 @@ zpeek --update               # upgrade from GitHub Releases (`--check` to check 
 zpeek --auto-update off      # toggle or inspect 24h background updates (`on | off | status`)
 ```
 
-`--audit-agents --fix` only adds a standalone `SKILL.md` for Claude Code, Codex, Cursor, Grok Build, Antigravity, OpenCode, Aider, and Raptor when they are installed. It never edits your existing instruction files.
+`--audit-agents --fix` only adds a standalone `SKILL.md` for Claude Code, Codex, Cursor, Grok Build, Shared Agents (`~/.agents`), Antigravity, OpenCode, Aider, and Raptor when they are installed. It never edits your existing instruction files.
 
 ## Benchmarks
 
 | Task | `zpeek` | Competitor Suite | Result |
 | :--- | ---: | :--- | :--- |
-| 200-shard Parquet lake (`1M` rows) | **1.85–6.79 ms**, **3.13 MiB** | DuckDB 74.67 ms (60.9 MiB) / PyArrow 327.8 ms (128.8 MiB) | **11x–26x faster** than DuckDB, **48x–168x** vs PyArrow |
-| 1M-row Parquet file (Zstd) | **0.71–12.11 ms**, **3.25 MiB** | DuckDB 143.6 ms / PyArrow 178.3 ms / Pandas 603.4 ms | **12x–40x faster** than DuckDB, **50x** vs Pandas |
-| 1M-row Arrow Feather v2 (Zstd) | **0.35 ms**, **3.39 MiB** | PyArrow 212.27 ms (125.4 MiB) | **606x faster**, **37x less RAM** |
-| 300k-row live SQLite + WAL | **0.72 ms**, **3.12 MiB** | `sqlite3` CLI 3.98 ms / Python `sqlite3` 17.52 ms | **5.5x–24.3x faster**, zero file locks |
+| 200-shard Parquet lake (`1M` rows) | **1.85 to 6.79 ms**, **3.13 MiB** | DuckDB 74.67 ms (60.9 MiB) / PyArrow 327.8 ms (128.8 MiB) | **up to 40x faster** than DuckDB, **up to 177x** vs PyArrow |
+| 1M-row Parquet file (Zstd) | **0.71 to 12.11 ms**, **3.25 MiB** | DuckDB 143.6 ms / PyArrow 178.3 ms / Pandas 603.4 ms | **up to 202x faster** than DuckDB, **up to 850x** vs Pandas |
+| 1M-row Arrow Feather v2 (Zstd) | **0.35 ms**, **3.39 MiB** | PyArrow 212.27 ms (125.4 MiB) | **up to 606x faster**, **37x less RAM** |
+| 300k-row live SQLite + WAL | **0.72 ms**, **3.12 MiB** | `sqlite3` CLI 3.98 ms / Python `sqlite3` 17.52 ms | **5.5x faster** than CLI, **up to 24.3x** vs Python, zero locks |
 | 128 MiB JSONL (`1.05M` rows), `--full` | **37.86 ms** (`1.19 ms` window), **3.13 MiB** | DuckDB 169.6 ms (248 MiB) / PyArrow 593.9 ms / `jaq` 1,732 ms | **4.5x faster** than DuckDB, **15.7x** vs PyArrow, **45.8x** vs `jaq` |
-| 512 MiB CSV (`8.1M` rows), `--full` | **240.1 ms** (187 ms idle; `1.68 ms` window), **3.18 MiB** | DuckDB `SUMMARIZE` 366.3 ms (756 MiB, 4,637 ms CPU) / `xan stats` 3,094 ms / Pandas 6,858 ms (1,579 MiB) | **1.5x–2.9x faster & 238x less RAM** than DuckDB, **12.9x** vs `xan`, **28.6x** vs Pandas |
+| 512 MiB CSV (`8.1M` rows), `--full` | **240.1 ms** (`187.4 ms` unloaded; `1.68 ms` window), **3.18 MiB** | DuckDB `SUMMARIZE` 366.3 ms (756 MiB, 4,637 ms CPU) / `xan stats` 3,094 ms / Pandas 6,858 ms (1,579 MiB) | **up to 1.9x faster** (`1.5x` loaded) & **238x less RAM** than DuckDB, **12.9x** vs `xan`, **28.6x** vs Pandas |
 
 AMD Ryzen 9 9950X3D on Fedora Linux, `hyperfine 2.0` medians, hardware PMU instruction counts, CPU time, and peak resident memory. `DuckDB SUMMARIZE` also computes quartiles and standard deviation, whereas `zpeek --full` focuses on exact counts, types, nulls, HyperLogLog distincts, min / max, and import hazards using 6 `pread` workers and AVX-512BW + `PCLMULQDQ` quote parity. Full tables and commands are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
@@ -132,7 +133,7 @@ AMD Ryzen 9 9950X3D on Fedora Linux, `hyperfine 2.0` medians, hardware PMU instr
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/brand/how-it-works-dark.svg">
-    <img alt="A 16 KiB pread probe feeds a native Thrift footer, SQLite B-tree, or PCLMULQDQ quote parser, then 10+ hazard guards, then one compact card with the schema and 3 clamped samples. In a Parquet file only the magic bytes, the first page, and the footer are read." src="assets/brand/how-it-works-light.svg" width="760">
+    <img alt="An 8 KiB pread probe feeds a native Thrift footer, SQLite B-tree, or PCLMULQDQ quote parser, then 10+ hazard guards, then one compact card with the schema and 3 clamped samples. In a Parquet file only the magic bytes, the first page, and the footer are read." src="assets/brand/how-it-works-light.svg" width="760">
   </picture>
 </p>
 
@@ -141,7 +142,7 @@ AMD Ryzen 9 9950X3D on Fedora Linux, `hyperfine 2.0` medians, hardware PMU instr
 3. **Check for hazards.** Every pass looks for the problems that break imports, and each finding has a stable code, a severity, and a location.
 4. **Print one bounded card.** Cell widths, column counts, and sample rows are capped, so a very wide table cannot flood a terminal or a prompt.
 
-Results are cached in `~/.cache/zpeek/v1` with private permissions and a per-user key. SQLite files and Parquet folders are always read fresh. There is no daemon and telemetry is off by default. Dataset inspection never uses the network; standalone user installs check GitHub Releases at most once every 24 hours in the background (verifying full archive SHA-256 against `SHA256SUMS` before swap, skipped automatically for Homebrew/Nix/Cargo/system packages and CI). Disable background checks anytime with `zpeek --auto-update off`, `ZPEEK_NO_AUTO_UPDATE=1`, or `ZPEEK_OFFLINE=1`.
+Results are cached in `~/.cache/zpeek/v1` with private permissions and a per-user key. SQLite, DuckDB, and Parquet folders are always read fresh. There is no daemon and telemetry is off by default. Dataset inspection never uses the network; standalone user installs check GitHub Releases at most once every 24 hours in the background (verifying full archive SHA-256 against `SHA256SUMS` before swap, skipped automatically for Homebrew/Nix/Cargo/system packages and CI). Disable background checks anytime with `zpeek --auto-update off`, `ZPEEK_NO_AUTO_UPDATE=1`, or `ZPEEK_OFFLINE=1`.
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) covers the parsers, limits, and cache format.
 
@@ -151,9 +152,9 @@ Results are cached in `~/.cache/zpeek/v1` with private permissions and a per-use
 - **Log files.** `.log` files also exit with code `3` and point you to [`zlog`](https://github.com/PedroACFerreira/ZenLog).
 - **Answering questions about the data.** There are no filters, joins, or aggregates. Use DuckDB, Polars, or SQL once you know what is in the file.
 - **Exact answers on big text files.** Above `768 KiB`, the default CSV and JSONL view is a sample, so row counts are estimates and a bad row between windows can be missed. Use `--full` to read everything.
-- **IDs that only look like numbers.** ZIP codes such as `05806` are typed as `int64`, and integers above `2^53` are not flagged as unsafe for JavaScript. Check the sample rows for those.
-- **DuckDB files without DuckDB.** Tables and columns come from the `duckdb` command if it is on your `PATH`. Without it you get file and storage-version details only.
-- **Deep Arrow detail.** Nested columns appear as `arrow_any`, Arrow files have no min / max, and compressed Arrow batches show no sample rows.
+- **IDs that only look like numbers.** Leading-zero values such as `05806` raise `LEADING_ZERO_ID` while still typing as `int64`, and integers above `2^53` are not flagged as unsafe for JavaScript. Import ID columns as text.
+- **DuckDB files without DuckDB.** Tables and columns come from the `duckdb` command if it is on your `PATH`. Without it you get file and storage-version details only (`DUCKDB_CLI_UNAVAILABLE`).
+- **Deep Arrow detail.** Flat and compressed (`LZ4_FRAME`, `ZSTD`) Arrow IPC / Feather v2 batches (including `Utf8View`, `DictionaryBatch` `isDelta` and replacements, and `Decimal256`) decode sample rows, whereas nested columns (`list<...>`, `struct`, `map`, `union`) omit cell previews and Arrow files carry no column min / max statistics.
 
 ## Companion tools
 

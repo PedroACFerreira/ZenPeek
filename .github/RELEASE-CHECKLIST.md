@@ -17,7 +17,7 @@ cargo test --locked --release
 ```
 
 - [ ] `ci.yml` is green on `main`. Start it once by hand to include macOS and Windows, which do not run on ordinary pushes.
-- [ ] Optional: start `release.yml` by hand. It builds all six archives without publishing.
+- [ ] Optional: start `release.yml` by hand. It builds all eight archives without publishing.
 
 ## 2. Tag
 
@@ -26,19 +26,17 @@ git tag -a vX.Y.Z -m "ZenPeek X.Y.Z"
 git push origin vX.Y.Z
 ```
 
-`release.yml` builds, checks, and publishes six archives plus `SHA256SUMS`:
+`release.yml` builds, checks, and publishes eight archives plus `SHA256SUMS`:
 
-- `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `x86_64-unknown-linux-gnu`
+- `x86_64-unknown-linux-musl`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`
 - `aarch64-apple-darwin`, `x86_64-apple-darwin`
-- `x86_64-pc-windows-msvc`
+- `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`
 
 macOS runners cost more than Linux ones on a private repository. Check the Actions budget before tagging if the repository is not public.
 
 ## 3. Update the Homebrew formula
 
-`HomebrewFormula/zenpeek.rb` ships with all-zero checksums until the first release exists, so `brew install` fails until this step is done.
-
-- [ ] Copy the macOS and Linux `musl` checksums from the release into the formula, then push to `main`:
+- [ ] Copy the new macOS and Linux `musl` checksums from `SHA256SUMS` into `HomebrewFormula/zenpeek.rb`, then push to `main`:
 
 ```bash
 gh release download vX.Y.Z -R PedroACFerreira/ZenPeek -p SHA256SUMS -O -

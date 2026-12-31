@@ -4,22 +4,24 @@ use std::{
     env,
     ffi::OsString,
     fs::{self, File, OpenOptions},
-    io::Read,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use crate::sys::{
-    atomic_replace_file, atomic_write_private, cache_root_dir, create_private_dir_all, env_abs_dir,
-    is_elevated_setid, is_symlink_or_reparse, modified_within, open_private_ro, open_private_rw,
-    zpeek_config_dir,
+    JsonBuf, atomic_replace_file, atomic_write_private, cache_root_dir, create_private_dir_all,
+    env_abs_dir, is_elevated_setid, is_symlink_or_reparse, modified_within, open_private_ro,
+    open_private_rw, proc_nonce, sanitize_tty_str, zpeek_config_dir,
 };
 
 const REPO_URL: &str = env!("CARGO_PKG_REPOSITORY");
 const VER: &str = env!("CARGO_PKG_VERSION");
 const STAMP: &str = "autoupdate.stamp";
+const LAST_ERR: &str = "autoupdate.last_error";
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 3600);
+const FAIL_BACKOFF: Duration = Duration::from_secs(3600);
 const STALE_AFTER: Duration = Duration::from_secs(600);
 const EXE: &str = env::consts::EXE_SUFFIX;
 pub const RELEASE_TARGETS: &str = "x86_64-unknown-linux-musl x86_64-unknown-linux-gnu aarch64-unknown-linux-musl aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-msvc aarch64-pc-windows-msvc";
@@ -72,9 +74,9 @@ pub fn autoupdate_status_detail() -> (bool, &'static str) {
         Err(_) => return (false, "disabled via unreadable or unrecognized config"),
         Ok(_) => {}
     }
-    let parsed = open_private_ro(&p).and_then(|(f, _)| {
+    let parsed = crate::sys::open_trusted_config_ro(&p).and_then(|f| {
         let mut s = String::new();
-        f.take(4096).read_to_string(&mut s).ok()?;
+        f.take(4097).read_to_string(&mut s).ok().filter(|&n| n <= 4096)?;
         let mut val = None;
         for line in s.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
             let rhs = line.split_once('=').map_or(line, |(_, v)| v);
@@ -98,26 +100,23 @@ pub fn is_package_managed_binary(exe: &Path) -> bool {
 }
 
 fn pkg_mgr_reason(exe: &Path) -> Option<&'static str> {
-    const PREFIXES: [&str; 7] =
-        ["/nix/store/", "/opt/homebrew/", "/usr/bin/", "/bin/", "/sbin/", "/usr/sbin/", "/snap/"];
-    const PARTS: [&str; 7] = [
-        "/cellar/",
-        "/.cargo/bin/",
-        "/cargo/bin/",
-        "/scoop/apps/",
-        "/scoop/shims/",
-        "/chocolatey/",
-        "/microsoft/winget/",
-    ];
+    const PFX: &str =
+        "/nix/store/ /opt/homebrew/ /home/linuxbrew/ /usr/bin/ /bin/ /sbin/ /usr/sbin/ /snap/";
+    const SUB: &str = "/cellar/ /.cargo/bin/ /cargo/bin/ /scoop/apps/ /scoop/shims/ /chocolatey/ /microsoft/winget/";
     let canon = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
     let s = lower_slash_path(&canon);
-    if s.contains("/cellar/") || s.starts_with("/opt/homebrew/") {
+    if s.contains("/cellar/")
+        || s.starts_with("/opt/homebrew/")
+        || s.starts_with("/home/linuxbrew/")
+    {
         return Some("managed by Homebrew (`brew upgrade zenpeek`)");
     }
     if s.starts_with("/nix/store/") {
         return Some("managed by Nix");
     }
-    if PREFIXES.iter().any(|p| s.starts_with(p)) || PARTS.iter().any(|p| s.contains(p)) {
+    if PFX.split_ascii_whitespace().any(|p| s.starts_with(p))
+        || SUB.split_ascii_whitespace().any(|p| s.contains(p))
+    {
         return Some("managed by package manager");
     }
     // `cargo install --root <custom>` writes `<root>/.crates.toml` alongside `<root>/bin/zpeek`.
@@ -140,27 +139,63 @@ fn is_dev_exe(exe: &Path) -> bool {
         || exe.parent().is_some_and(|d| d.join("deps").is_dir() && d.join(".fingerprint").is_dir())
 }
 
+fn has_prebuilt_host_target() -> bool {
+    !host_targets().is_empty()
+        || env::var_os("ZPEEK_UPDATE_TARGET")
+            .and_then(|v| v.into_string().ok())
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
 pub fn doctor_autoupdate_summary(exe: &Path) -> String {
-    if let Some(mgr) = pkg_mgr_reason(exe) {
+    let base = if let Some(mgr) = pkg_mgr_reason(exe) {
         format!("skipped ({mgr})")
     } else if is_dev_exe(exe) {
         "skipped (cargo target build)".into()
+    } else if !has_prebuilt_host_target() {
+        "skipped (source build; no prebuilt release archive)".into()
     } else {
         let (on, src) = autoupdate_status_detail();
         format!("{} ({src})", if on { "on" } else { "off" })
+    };
+    if let Some((f, _)) = cache_root_dir().and_then(|c| open_private_ro(&c.join(LAST_ERR))) {
+        let mut s = String::new();
+        if f.take(512).read_to_string(&mut s).is_ok() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return format!("{base} [last_error: {}]", sanitize_tty_str(trimmed, true));
+            }
+        }
+    }
+    base
+}
+
+fn emit_line(out: &mut dyn Write, s: &str) -> Result<(), String> {
+    match writeln!(out, "{s}") {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(e.to_string()),
     }
 }
 
-pub fn run_autoupdate_cli(args: &[OsString]) -> Result<i32, String> {
+pub fn run_autoupdate_cli(
+    args: &[OsString],
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<i32, String> {
     if args.len() > 1 {
         return Err("usage: zpeek --auto-update [on | off | status]".into());
     }
     match args.first().and_then(|s| s.to_str()).unwrap_or("status") {
         "status" => {
-            println!(
-                "auto-update: {}",
-                doctor_autoupdate_summary(&env::current_exe().unwrap_or_default())
-            );
+            let exe = env::current_exe().unwrap_or_default();
+            let summary = doctor_autoupdate_summary(&exe);
+            if json {
+                let mut jb = JsonBuf::root(160);
+                jb.kv_str(",", "auto_update", &summary).ch('}');
+                emit_line(out, &jb.0)?;
+            } else {
+                emit_line(out, &format!("auto-update: {}", sanitize_tty_str(&summary, true)))?;
+            }
             Ok(0)
         }
         m @ ("on" | "off") => {
@@ -170,15 +205,25 @@ pub fn run_autoupdate_cli(args: &[OsString]) -> Result<i32, String> {
                 .map_err(|e| e.to_string())?;
             if on && let Some(cdir) = cache_root_dir() {
                 let _ = fs::remove_file(cdir.join(STAMP));
+                let _ = fs::remove_file(cdir.join(LAST_ERR));
             }
-            println!("zpeek: auto-update {m} ({})", cfg.display());
+            if json {
+                let mut jb = JsonBuf::root(160);
+                jb.kv_str(",", "auto_update", m)
+                    .kv_str(",", "config", &cfg.display().to_string())
+                    .ch('}');
+                emit_line(out, &jb.0)?;
+            } else {
+                let cp = sanitize_tty_str(&cfg.display().to_string(), true);
+                emit_line(out, &format!("zpeek: auto-update {m} ({cp})"))?;
+            }
             Ok(0)
         }
         o => Err(format!("unknown `--auto-update` mode `{o}` (expected `on`, `off`, `status`)")),
     }
 }
 
-pub fn run_update_cli(args: &[OsString]) -> Result<i32, String> {
+pub fn run_update_cli(args: &[OsString], json: bool, out: &mut dyn Write) -> Result<i32, String> {
     let (mut check, mut force, mut quiet) = (false, false, false);
     for raw in args {
         match raw.to_str().unwrap_or("") {
@@ -189,20 +234,42 @@ pub fn run_update_cli(args: &[OsString]) -> Result<i32, String> {
         }
     }
     if !quiet {
-        return perform_update(check, force, false).map(|()| 0);
+        let _fg_lock = (!check)
+            .then(cache_root_dir)
+            .flatten()
+            .filter(|d| create_private_dir_all(d).is_ok())
+            .and_then(|d| open_private_rw(&d.join("autoupdate.lock"), false).ok())
+            .inspect(|lf| {
+                let _ = lf.lock();
+            });
+        return perform_update(check, force, false, json, out).map(|()| 0);
     }
+    let claimed = env::var_os("ZPEEK_SPAWN_CLAIMED").is_some_and(|v| v == "1");
     if let Some(cdir) = cache_root_dir().filter(|d| create_private_dir_all(d).is_ok())
         && let Ok(lf) = open_private_rw(&cdir.join("autoupdate.lock"), false)
         && lf.try_lock().is_ok()
-        && modified_within(&cdir.join(STAMP), CHECK_INTERVAL) != Some(true)
+        && (claimed || modified_within(&cdir.join(STAMP), CHECK_INTERVAL) != Some(true))
+        && modified_within(&cdir.join(LAST_ERR), FAIL_BACKOFF) != Some(true)
     {
         touch_stamp(&cdir);
-        let _ = perform_update(false, false, true);
+        match perform_update(false, false, true, false, out) {
+            Ok(()) => {
+                let _ = fs::remove_file(cdir.join(LAST_ERR));
+                touch_stamp(&cdir);
+            }
+            Err(e) => {
+                record_last_error(&cdir, &e);
+                set_stamp_backoff(&cdir, FAIL_BACKOFF);
+            }
+        }
     }
     Ok(0)
 }
 
 fn background_updatable_exe() -> Option<PathBuf> {
+    if !has_prebuilt_host_target() {
+        return None;
+    }
     let exe = env::current_exe().ok()?;
     let exe = fs::canonicalize(&exe).unwrap_or(exe);
     if is_dev_exe(&exe) || is_package_managed_binary(&exe) {
@@ -234,6 +301,7 @@ pub fn maybe_spawn_background_autoupdate() {
     }
     let Some(cdir) = cache_root_dir() else { return };
     if modified_within(&cdir.join(STAMP), CHECK_INTERVAL) == Some(true)
+        || modified_within(&cdir.join(LAST_ERR), FAIL_BACKOFF) == Some(true)
         || !autoupdate_status_detail().0
         || is_elevated_setid()
         || SKIP.split_ascii_whitespace().any(|k| env::var_os(k).is_some())
@@ -244,9 +312,22 @@ pub fn maybe_spawn_background_autoupdate() {
     if create_private_dir_all(&cdir).is_err() {
         return;
     }
+    {
+        let Ok(lf) = open_private_rw(&cdir.join("autoupdate.lock"), false) else { return };
+        if lf.try_lock().is_err()
+            || modified_within(&cdir.join(STAMP), CHECK_INTERVAL) == Some(true)
+            || modified_within(&cdir.join(LAST_ERR), FAIL_BACKOFF) == Some(true)
+        {
+            return;
+        }
+        set_stamp_backoff(&cdir, Duration::from_secs(120));
+    }
     let mut cmd = Command::new(&exe);
     cmd.current_dir(&cdir);
-    cmd.args(["--update", "--quiet-auto"]).env("ZPEEK_NO_AUTO_UPDATE", "1");
+    cmd.args(["--update", "--quiet-auto"])
+        .env("ZPEEK_NO_AUTO_UPDATE", "1")
+        .env("ZPEEK_SPAWN_CLAIMED", "1")
+        .env_remove("ZPEEK_TELEMETRY");
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(unix)]
     {
@@ -266,7 +347,7 @@ pub fn maybe_spawn_background_autoupdate() {
     {
         // CREATE_NO_WINDOW (0x0800_0000) | CREATE_NEW_PROCESS_GROUP (0x0000_0200)
         std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0200);
-        crate::sys::spawn_without_std_handle_inherit(&mut cmd);
+        let _ = crate::sys::spawn_without_std_handle_inherit(&mut cmd);
     }
 }
 
@@ -316,24 +397,83 @@ fn run_clean(cmd: &mut Command) -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+#[cfg(windows)]
+fn windows_native_arch() -> Option<&'static str> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut core::ffi::c_void;
+        fn GetProcAddress(
+            module: *mut core::ffi::c_void,
+            proc_name: *const u8,
+        ) -> *const core::ffi::c_void;
+    }
+    type IsWow64Process2Fn = unsafe extern "system" fn(isize, *mut u16, *mut u16) -> i32;
+    const K32: [u16; 13] = [
+        b'k' as u16,
+        b'e' as u16,
+        b'r' as u16,
+        b'n' as u16,
+        b'e' as u16,
+        b'l' as u16,
+        b'3' as u16,
+        b'2' as u16,
+        b'.' as u16,
+        b'd' as u16,
+        b'l' as u16,
+        b'l' as u16,
+        0,
+    ];
+    let k32 = unsafe { GetModuleHandleW(K32.as_ptr()) };
+    if !k32.is_null() {
+        let sym = unsafe { GetProcAddress(k32, b"IsWow64Process2\0".as_ptr()) };
+        if !sym.is_null() {
+            let f =
+                unsafe { core::mem::transmute::<*const core::ffi::c_void, IsWow64Process2Fn>(sym) };
+            let (mut proc_m, mut native_m) = (0u16, 0u16);
+            if unsafe { f(-1isize, &mut proc_m, &mut native_m) } != 0 {
+                return match native_m {
+                    0xAA64 => Some("aarch64"),
+                    0x8664 => Some("x86_64"),
+                    _ => None,
+                };
+            }
+        }
+    }
+    let wow = env::var_os("PROCESSOR_ARCHITEW6432")?;
+    if wow.eq_ignore_ascii_case("ARM64") {
+        Some("aarch64")
+    } else if wow.eq_ignore_ascii_case("AMD64") {
+        Some("x86_64")
+    } else {
+        None
+    }
+}
+
 fn host_targets() -> Vec<&'static str> {
-    let (os, arch) = (env::consts::OS, env::consts::ARCH);
-    if (os, arch) == ("macos", "x86_64")
-        && run_clean(Command::new("/usr/sbin/sysctl").args(["-n", "hw.optional.arm64"]))
-            .is_some_and(|o| o.trim() == "1")
+    #[cfg(windows)]
     {
-        return vec!["aarch64-apple-darwin", "x86_64-apple-darwin"];
+        return match windows_native_arch().unwrap_or(env::consts::ARCH) {
+            "aarch64" => vec!["aarch64-pc-windows-msvc", "x86_64-pc-windows-msvc"],
+            "x86_64" => vec!["x86_64-pc-windows-msvc"],
+            _ => Vec::new(),
+        };
     }
-    if (os, arch) == ("windows", "aarch64") {
-        return vec!["aarch64-pc-windows-msvc", "x86_64-pc-windows-msvc"];
+    #[cfg(not(windows))]
+    {
+        let (os, arch) = (env::consts::OS, env::consts::ARCH);
+        if (os, arch) == ("macos", "x86_64")
+            && run_clean(Command::new("/usr/sbin/sysctl").args(["-n", "hw.optional.arm64"]))
+                .is_some_and(|o| o.trim() == "1")
+        {
+            return vec!["aarch64-apple-darwin", "x86_64-apple-darwin"];
+        }
+        let pat = match os {
+            "linux" => format!("{arch}-unknown-linux-"),
+            "macos" => format!("{arch}-apple-darwin"),
+            _ => return Vec::new(),
+        };
+        RELEASE_TARGETS.split_ascii_whitespace().filter(|t| t.starts_with(&pat)).collect()
     }
-    let pat = match os {
-        "linux" => format!("{arch}-unknown-linux-"),
-        "macos" => format!("{arch}-apple-darwin"),
-        "windows" => format!("{arch}-pc-windows-msvc"),
-        _ => return Vec::new(),
-    };
-    RELEASE_TARGETS.split_ascii_whitespace().filter(|t| t.starts_with(&pat)).collect()
 }
 
 fn release_targets_for(override_raw: Option<&str>) -> Result<Vec<&'static str>, String> {
@@ -394,7 +534,8 @@ fn resolve_curl_bin() -> Option<PathBuf> {
 #[cfg(windows)]
 fn powershell_cmd(script: &str) -> Result<Command, String> {
     let ps = win_sys32_bin(r"WindowsPowerShell\v1.0\powershell.exe")
-        .ok_or("System32 powershell.exe not found")?;
+        .or_else(|| crate::tools::find_companion_bin("pwsh"))
+        .ok_or("System32 powershell.exe or pwsh not found")?;
     let mut cmd = Command::new(ps);
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
     Ok(cmd)
@@ -421,52 +562,56 @@ fn download_to(url: &str, dest: &Path) -> Result<(), String> {
     if !url.strip_prefix("https://").is_some_and(|r| !r.is_empty() && !r.starts_with('-')) {
         return Err(format!("refusing non-HTTPS update URL `{url}`"));
     }
-    if let Some(curl) = resolve_curl_bin() {
+    let curl_bin = resolve_curl_bin();
+    if let Some(ref curl) = curl_bin {
         let mut c = Command::new(curl);
-        c.args([
-            "--proto",
-            "=https",
-            "--tlsv1.2",
-            "-fsSL",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            "180",
-            "-o",
-        ])
-        .arg(dest)
-        .args(["--", url]);
+        let flags = "--proto =https --tlsv1.2 -fsSL --connect-timeout 10 --max-time 180 -o";
+        c.args(flags.split_ascii_whitespace()).arg(dest).args(["--", url]);
         if run_clean(&mut c).is_some() {
             return Ok(());
         }
     }
     #[cfg(unix)]
     {
+        let mut had_https_client = curl_bin.is_some();
+        let mut saw_insecure_wget = false;
         if let Some(wget) = crate::tools::find_companion_bin("wget") {
-            let https_only = run_clean(Command::new(&wget).arg("--help"))
-                .is_some_and(|h| h.contains("--https-only"));
-            let mut c = Command::new(wget);
-            c.arg("-q");
-            if https_only {
-                c.arg("--https-only");
-            }
-            c.args(["-T", "30", "-O"]).arg(dest).args(["--", url]);
-            if run_clean(&mut c).is_some() {
-                return Ok(());
+            if run_clean(Command::new(&wget).arg("--help"))
+                .is_some_and(|h| h.contains("--https-only"))
+            {
+                had_https_client = true;
+                if run_clean(
+                    Command::new(wget)
+                        .args(["-q", "--https-only", "-T", "30", "-O"])
+                        .arg(dest)
+                        .args(["--", url]),
+                )
+                .is_some()
+                {
+                    return Ok(());
+                }
+            } else {
+                saw_insecure_wget = true;
             }
         }
         #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
-        if let Some(fetch) = crate::tools::find_companion_bin("fetch")
-            && run_clean(Command::new(fetch).args(["-q", "-T", "30", "-o"]).arg(dest).arg(url))
+        if let Some(fetch) = crate::tools::find_companion_bin("fetch") {
+            had_https_client = true;
+            if run_clean(Command::new(fetch).args(["-q", "-T", "30", "-o"]).arg(dest).arg(url))
                 .is_some()
-        {
-            return Ok(());
+            {
+                return Ok(());
+            }
         }
-        #[cfg(target_os = "openbsd")]
-        if let Some(ftp) = crate::tools::find_companion_bin("ftp")
-            && run_clean(Command::new(ftp).args(["-V", "-o"]).arg(dest).arg(url)).is_some()
-        {
-            return Ok(());
+        #[cfg(any(target_os = "openbsd", target_os = "netbsd"))]
+        if let Some(ftp) = crate::tools::find_companion_bin("ftp") {
+            had_https_client = true;
+            if run_clean(Command::new(ftp).args(["-V", "-o"]).arg(dest).arg(url)).is_some() {
+                return Ok(());
+            }
+        }
+        if saw_insecure_wget && !had_https_client {
+            return Err("refusing wget without --https-only (install curl or GNU wget)".into());
         }
     }
     #[cfg(windows)]
@@ -507,14 +652,7 @@ fn resolve_latest_tag(base: &str, staging: &Path) -> Result<String, String> {
     if let Some(curl) = resolve_curl_bin() {
         let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
         let mut c = Command::new(curl);
-        c.args([
-            "--proto",
-            "=https",
-            "--tlsv1.2",
-            "-fsSLI",
-            "--max-time",
-            "15",
-            "-o",
+        c.args("--proto =https --tlsv1.2 -fsSLI --max-time 15 -o".split_ascii_whitespace()).args([
             null,
             "-w",
             "%{url_effective}",
@@ -522,15 +660,8 @@ fn resolve_latest_tag(base: &str, staging: &Path) -> Result<String, String> {
             &probe,
         ]);
         if let Some(eff) = run_clean(&mut c) {
-            let tag = eff
-                .trim()
-                .split(['?', '#'])
-                .next()
-                .unwrap_or("")
-                .rsplit('/')
-                .next()
-                .unwrap_or("")
-                .trim();
+            let base_url = eff.trim().split(['?', '#']).next().unwrap_or("");
+            let tag = base_url.rsplit('/').next().unwrap_or("").trim();
             if tag.starts_with('v') && is_valid_release_tag(tag) {
                 return Ok(tag.to_string());
             }
@@ -563,22 +694,12 @@ fn sweep_stale_update_dirs(cache_root: &Path) {
     }
 }
 
-fn is_retired_zpeek_temp_name(name: &str) -> bool {
-    const PREFIXES: [&str; 6] = [
-        ".zpeek.new.",
-        ".zpeek.exe.new.",
-        ".zpeek.exe.old.",
-        ".zpeek.exe.retire.",
-        ".zpeek.retire.",
-        ".zpeek-new-",
-    ];
-    PREFIXES.iter().any(|pfx| {
+pub(crate) fn is_retired_zpeek_temp_name(name: &str) -> bool {
+    const PFX: &str = ".zpeek.new. .zpeek.old. .zpeek.exe.new. .zpeek.exe.old. .zpeek.exe.retire. .zpeek.retire. .zpeek-new-";
+    PFX.split_ascii_whitespace().any(|pfx| {
         name.strip_prefix(pfx).is_some_and(|rest| {
-            let tail = if *pfx == ".zpeek-new-" {
-                rest.strip_suffix(".exe").unwrap_or(rest)
-            } else {
-                rest
-            };
+            let tail =
+                if pfx == ".zpeek-new-" { rest.strip_suffix(".exe").unwrap_or(rest) } else { rest };
             !tail.is_empty()
                 && tail.bytes().all(|b| b.is_ascii_hexdigit() || b == b'.' || b == b'-')
         })
@@ -606,6 +727,22 @@ fn sweep_retired_binaries(dir: &Path) {
 fn touch_stamp(root: &Path) {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let _ = atomic_write_private(&root.join(STAMP), "stamp", format!("{now}\n").as_bytes());
+}
+
+fn set_stamp_backoff(root: &Path, window: Duration) {
+    let sp = root.join(STAMP);
+    if let Some(back) = SystemTime::now().checked_sub(CHECK_INTERVAL.saturating_sub(window))
+        && let Ok(f) = open_private_rw(&sp, false)
+    {
+        let _ = f.set_times(fs::FileTimes::new().set_modified(back));
+    }
+}
+
+fn record_last_error(root: &Path, err: &str) {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let clean = sanitize_tty_str(err, true);
+    let _ =
+        atomic_write_private(&root.join(LAST_ERR), "err", format!("{now} {clean}\n").as_bytes());
 }
 
 fn lookup_expected_sha256(sums: &str, archive_name: &str) -> Option<String> {
@@ -694,37 +831,62 @@ fn stage_target(
     }
 }
 
-fn perform_update(check_only: bool, force: bool, quiet: bool) -> Result<(), String> {
+fn perform_update(
+    check_only: bool,
+    force: bool,
+    quiet: bool,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<(), String> {
     if env_bool("ZPEEK_OFFLINE") == Some(true) || is_elevated_setid() {
         return Err("refusing self-update while offline or elevated".into());
     }
+    let target_override = env::var("ZPEEK_UPDATE_TARGET").ok();
+    let targets =
+        if check_only { Vec::new() } else { release_targets_for(target_override.as_deref())? };
     let root = cache_root_dir().ok_or("cannot resolve safe private cache directory")?;
     create_private_dir_all(&root).map_err(|e| format!("cannot prepare cache dir: {e}"))?;
     sweep_stale_update_dirs(&root);
-    let staging = Staging(root.join(format!("update-tmp.{}", std::process::id())));
+    let staging =
+        Staging(root.join(format!("update-tmp.{}.{:016x}", std::process::id(), proc_nonce())));
     let _ = fs::remove_dir_all(&staging.0);
     create_private_dir_all(&staging.0).map_err(|e| format!("cannot create staging dir: {e}"))?;
 
     let base_s = env::var("ZPEEK_UPDATE_BASE_URL")
         .ok()
+        .map(|s| s.trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| REPO_URL.into());
-    let base = base_s.trim_end_matches('/');
+    let base = base_s.as_str();
     let tag = resolve_latest_tag(base, &staging.0)?;
     let ver = tag.strip_prefix('v').unwrap_or(&tag);
     if !is_valid_release_tag(&tag) || !is_safe_tok(ver) {
         return Err(format!("refusing malformed version `{ver}`"));
     }
     touch_stamp(&root);
-    if parse_semver(ver) <= parse_semver(VER) && (check_only || !force) {
-        if !quiet {
-            println!("zpeek v{VER} is already up to date (latest: v{ver}).");
+    let _ = fs::remove_file(root.join(LAST_ERR));
+    let emit_status = |out: &mut dyn Write, st: &str, txt: String| -> Result<(), String> {
+        if json {
+            let mut jb = JsonBuf::root(160);
+            jb.kv_str(",", "status", st)
+                .kv_str(",", "current", VER)
+                .kv_str(",", "latest", ver)
+                .ch('}');
+            emit_line(out, &jb.0)
+        } else {
+            emit_line(out, &txt)
         }
-        return Ok(());
+    };
+    if parse_semver(ver) <= parse_semver(VER) && (check_only || !force) {
+        let msg = format!("zpeek v{VER} is already up to date (latest: v{ver}).");
+        return if quiet { Ok(()) } else { emit_status(out, "up_to_date", msg) };
     }
     if check_only {
-        println!("update available: zpeek v{VER} -> v{ver}");
-        return Ok(());
+        return emit_status(
+            out,
+            "update_available",
+            format!("update available: zpeek v{VER} -> v{ver}"),
+        );
     }
     let exe = env::current_exe().map_err(|e| e.to_string())?;
     let bin_name = format!("zpeek{EXE}");
@@ -732,11 +894,12 @@ fn perform_update(check_only: bool, force: bool, quiet: bool) -> Result<(), Stri
         Some(dir) => dir.join(&bin_name),
         None => match (!force).then(|| pkg_mgr_reason(&exe)).flatten() {
             Some(r) => return Err(format!("skipping self-update: binary is {r}")),
-            None => fs::canonicalize(&exe).unwrap_or(exe),
+            None if fs::canonicalize(&exe).is_ok() => {
+                crate::sys::canonicalize_existing_prefix(&exe)
+            }
+            None => exe,
         },
     };
-    let target_override = env::var("ZPEEK_UPDATE_TARGET").ok();
-    let targets = release_targets_for(target_override.as_deref())?;
 
     let sums_p = staging.0.join("SHA256SUMS");
     download_to(&format!("{base}/releases/download/{tag}/SHA256SUMS"), &sums_p)?;
@@ -758,7 +921,8 @@ fn perform_update(check_only: bool, force: bool, quiet: bool) -> Result<(), Stri
     let parent = install_target.parent().ok_or("invalid install target parent")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     sweep_retired_binaries(parent);
-    let staged = parent.join(format!(".{bin_name}.new.{}", std::process::id()));
+    let staged =
+        parent.join(format!(".{bin_name}.new.{}.{:016x}", std::process::id(), proc_nonce()));
     let _ = fs::remove_file(&staged);
     let stage_and_swap = || -> std::io::Result<()> {
         fs::copy(&extracted, &staged)?;
@@ -772,7 +936,20 @@ fn perform_update(check_only: bool, force: bool, quiet: bool) -> Result<(), Stri
         return Err(format!("atomic replace failed: {e}"));
     }
     if !quiet {
-        println!("updated zpeek v{VER} -> v{ver} ({target}) at {}", install_target.display());
+        let disp = install_target.display().to_string();
+        if json {
+            let mut jb = JsonBuf::root(256);
+            jb.kv_str(",", "status", "updated")
+                .kv_str(",", "from", VER)
+                .kv_str(",", "to", ver)
+                .kv_str(",", "target", target)
+                .kv_str(",", "path", &disp)
+                .ch('}');
+            emit_line(out, &jb.0)?;
+        } else {
+            let clean_p = sanitize_tty_str(&disp, true);
+            emit_line(out, &format!("updated zpeek v{VER} -> v{ver} ({target}) at {clean_p}"))?;
+        }
     }
     Ok(())
 }
@@ -789,8 +966,17 @@ fn is_safe_archive_entry(entry: &str) -> bool {
 
 #[cfg(not(windows))]
 fn unpack_verified_archive(archive: &Path, unpack_dir: &Path) -> Result<(), String> {
+    let candidates: &[&str] = if cfg!(any(target_os = "solaris", target_os = "illumos")) {
+        &["gtar", "bsdtar", "tar"]
+    } else {
+        &["tar", "bsdtar", "gtar"]
+    };
+    let tar_bin = candidates
+        .iter()
+        .find_map(|n| crate::tools::find_companion_bin(n))
+        .ok_or_else(|| "no `tar` (`gtar`/`bsdtar`) executable found on PATH".to_string())?;
     let tar_ls =
-        |f: &str| run_clean(Command::new("tar").arg(f).arg(archive)).filter(|s| !s.is_empty());
+        |f: &str| run_clean(Command::new(&tar_bin).arg(f).arg(archive)).filter(|s| !s.is_empty());
     if !tar_ls("-tvzf").is_some_and(|s| {
         s.lines().filter(|l| !l.trim().is_empty()).all(|l| l.starts_with(['-', 'd']))
     }) {
@@ -799,18 +985,11 @@ fn unpack_verified_archive(archive: &Path, unpack_dir: &Path) -> Result<(), Stri
     if !tar_ls("-tzf").is_some_and(|s| s.lines().all(is_safe_archive_entry)) {
         return Err("refusing tar archive with unsafe traversal entry".into());
     }
-    let ok = run_clean(
-        Command::new("tar")
-            .args(["--no-same-owner", "--no-same-permissions", "-xzf"])
-            .arg(archive)
-            .arg("-C")
-            .arg(unpack_dir),
-    )
-    .is_some()
-        || run_clean(
-            Command::new("tar").args(["-o", "-xzf"]).arg(archive).arg("-C").arg(unpack_dir),
-        )
-        .is_some();
+    let untar = |flags: &[&str]| {
+        run_clean(Command::new(&tar_bin).args(flags).arg(archive).arg("-C").arg(unpack_dir))
+            .is_some()
+    };
+    let ok = untar(&["--no-same-owner", "--no-same-permissions", "-xzf"]) || untar(&["-o", "-xzf"]);
     ok.then_some(()).ok_or_else(|| "`tar -xzf` failed".into())
 }
 
@@ -829,24 +1008,22 @@ mod tests {
 
     #[test]
     fn package_manager_semver_and_archive_safety_invariants() {
-        assert!(!is_package_managed_binary(Path::new("/home/alice/.local/bin/zpeek")));
-        assert!(!is_package_managed_binary(Path::new(r"C:\Users\alice\.local\bin\zpeek.exe")));
-        assert!(!is_package_managed_binary(Path::new("/Users/alice/bin/zpeek")));
-        assert!(is_package_managed_binary(Path::new("/usr/bin/zpeek")));
-        assert!(is_package_managed_binary(Path::new("/bin/zpeek")));
-        assert!(is_package_managed_binary(Path::new("/sbin/zpeek")));
-        assert!(is_package_managed_binary(Path::new("/usr/sbin/zpeek")));
-        assert!(is_package_managed_binary(Path::new("/snap/bin/zpeek")));
-        assert!(is_package_managed_binary(Path::new("/nix/store/abc123-zenpeek/bin/zpeek")));
-        assert!(is_package_managed_binary(Path::new("/opt/homebrew/bin/zpeek")));
-        assert!(is_package_managed_binary(Path::new("/usr/local/Cellar/zenpeek/0.1.0/bin/zpeek")));
-        assert!(is_package_managed_binary(Path::new("/home/alice/.cargo/bin/zpeek")));
-        assert!(is_package_managed_binary(Path::new(r"C:\ProgramData\chocolatey\bin\zpeek.exe")));
-        assert!(is_package_managed_binary(Path::new(r"C:\Users\alice\scoop\shims\zpeek.exe")));
-
+        for user_p in [
+            "/home/alice/.local/bin/zpeek",
+            r"C:\Users\alice\.local\bin\zpeek.exe",
+            "/Users/alice/bin/zpeek",
+        ] {
+            assert!(!is_package_managed_binary(Path::new(user_p)));
+        }
+        let pkg_paths = "/usr/bin/zpeek|/bin/zpeek|/sbin/zpeek|/usr/sbin/zpeek|/snap/bin/zpeek|\
+            /nix/store/abc123-zenpeek/bin/zpeek|/opt/homebrew/bin/zpeek|/home/linuxbrew/.linuxbrew/bin/zpeek|\
+            /usr/local/Cellar/zenpeek/0.1.0/bin/zpeek|/home/alice/.cargo/bin/zpeek|\
+            C:\\ProgramData\\chocolatey\\bin\\zpeek.exe|C:\\Users\\alice\\scoop\\shims\\zpeek.exe";
+        for pkg_p in pkg_paths.split('|') {
+            assert!(is_package_managed_binary(Path::new(pkg_p)));
+        }
         let ord = ["0.1.0-alpha.1", "0.1.0-rc.1", "0.1.0-rc.2", "0.1.0-rc.10", "v0.1.0", "0.1.1"];
         assert!(ord.windows(2).all(|w| parse_semver(w[0]) < parse_semver(w[1])));
-
         assert_eq!(
             release_targets_for(Some("x86_64-unknown-linux-musl")).unwrap(),
             vec!["x86_64-unknown-linux-musl"]
@@ -856,38 +1033,32 @@ mod tests {
             vec!["x86_64-unknown-linux-musl", "x86_64-unknown-linux-gnu"]
         );
         assert!(release_targets_for(Some("x86_64")).is_err());
-
         assert!(is_safe_archive_entry("zenpeek-0.1.0-x86_64-unknown-linux-musl/zpeek"));
         for bad in ["", "/etc/passwd", "../evil", "a/../../b", "a/ .. /b", r"C:\evil", " ../x"] {
             assert!(!is_safe_archive_entry(bad), "expected unsafe entry: {bad}");
         }
-
-        assert_eq!(parse_bool("\"off\""), Some(false));
-        assert_eq!(parse_bool("'on'"), Some(true));
-        assert_eq!(parse_bool("unrecognized"), None);
-
+        assert_eq!(
+            (parse_bool("\"off\""), parse_bool("'on'"), parse_bool("unrecognized")),
+            (Some(false), Some(true), None)
+        );
         let scratch = crate::sys::TestScratchDir::new("sweep-retired");
         let old_time = SystemTime::now() - Duration::from_secs(3600);
         let mk_old = |name: &str| {
             let p = scratch.path().join(name);
             fs::write(&p, b"x").unwrap();
-            File::options()
-                .write(true)
-                .open(&p)
-                .unwrap()
-                .set_times(fs::FileTimes::new().set_modified(old_time))
-                .unwrap();
+            let ft = fs::FileTimes::new().set_modified(old_time);
+            File::options().write(true).open(&p).unwrap().set_times(ft).unwrap();
             p
         };
-        let keep_a = mk_old("my-zpeek.old.bak");
-        let keep_b = mk_old("zpeek.old.notes");
-        let keep_c = mk_old(".zpeek.exe.old.notes");
-        let drop_a = mk_old(".zpeek.new.4242");
-        let drop_b = mk_old(".zpeek.exe.old.4242.1");
-        let drop_c = mk_old(".zpeek.retire.99");
-        let drop_d = mk_old(".zpeek-new-0123456789abcdef.exe");
+        let keeps = ["my-zpeek.old.bak", "zpeek.old.notes", ".zpeek.exe.old.notes"].map(mk_old);
+        let drops = [
+            ".zpeek.new.4242",
+            ".zpeek.exe.old.4242.1",
+            ".zpeek.retire.99",
+            ".zpeek-new-0123456789abcdef.exe",
+        ]
+        .map(mk_old);
         sweep_retired_binaries(scratch.path());
-        assert!(keep_a.is_file() && keep_b.is_file() && keep_c.is_file());
-        assert!(!drop_a.exists() && !drop_b.exists() && !drop_c.exists() && !drop_d.exists());
+        assert!(keeps.iter().all(|p| p.is_file()) && drops.iter().all(|p| !p.exists()));
     }
 }

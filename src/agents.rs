@@ -1,6 +1,6 @@
 //! Coding-agent skill discovery, non-destructive wiring (`--audit-agents [--fix]`),
 //! and clean removal (`--unwire-agents`) across Claude Code, Codex, Cursor, Grok Build,
-//! Antigravity, OpenCode, Aider, and Raptor.
+//! Shared Agents (`~/.agents`), Antigravity, OpenCode, Aider, and Raptor.
 //!
 //! Safety rule: ONLY creates/removes standalone `.../skills/zenpeek/SKILL.md` files inside
 //! already-installed agent config roots. Never touches `AGENTS.md`, `CLAUDE.md`, or `INSTRUCTIONS.md`.
@@ -14,40 +14,7 @@ use std::{
 
 use crate::sys::atomic_write_private;
 
-pub const EMBEDDED_SKILL_MD: &str = r#"---
-name: zenpeek
-description: Millisecond zero-scan X-ray for Parquet, SQLite, DuckDB, Arrow IPC/Feather, CSV/TSV, and JSONL datasets — schema, row counts, min/max/nulls, 3 width-clamped samples, and pipeline hazards before writing SQL/Polars/Pandas code.
----
-
-# ZenPeek (`zpeek`) — Zero-Scan Dataset X-Ray for Agents
-
-Run `zpeek` **before** spawning Python, DuckDB, Polars, or SQLite queries against unfamiliar `.parquet`, `.sqlite`, `.duckdb`, `.arrow`, `.feather`, `.csv`, `.tsv`, or `.jsonl` files.
-
-## Core Commands
-
-```bash
-# 1. Millisecond Turn-1 schema, stats, 3 width-clamped sample rows & hazard check
-zpeek --llm path/to/dataset.parquet
-zpeek --llm path/to/partitioned_parquet_dir/
-zpeek --llm path/to/app.sqlite
-zpeek --llm path/to/events.csv
-
-# 2. Exact full-file pass (exact row count + HLL distincts on CSV/JSONL, or deep SQLite B-tree count)
-zpeek --full path/to/large.csv
-
-# 3. Schema, null-rate spike & hazard diff between two dataset versions
-zpeek diff old_shard.parquet new_shard.parquet
-
-# 4. Filter specific columns/tables or check data-pipeline hazards only
-zpeek --columns "user_*,amount" --json path/to/data.parquet
-zpeek --hazards-only path/to/messy.csv
-```
-
-## Routing & Strict Format Boundary
-- Tabular / columnar / DB data (`.parquet`, `.sqlite`, `.duckdb`, `.arrow`, `.csv`, `.tsv`, `.jsonl`) -> **`zpeek`**
-- Unstructured / semi-structured logs (`.log`, `.out`, `.err`, `.log.gz`, `.log.zst`, crash tracebacks) -> **`zlog`**
-- `zpeek` **strictly refuses** PDFs and Office documents (`.pdf`, `.docx`, `.xlsx`, `.pptx`).
-"#;
+pub const EMBEDDED_SKILL_MD: &str = include_str!("../skills/zenpeek/SKILL.md");
 
 #[derive(Clone, Debug)]
 pub struct AgentTarget {
@@ -56,24 +23,21 @@ pub struct AgentTarget {
     pub skill_file: PathBuf,
     pub root_present: bool,
     pub skill_wired: bool,
+    pub skill_link_managed: bool,
 }
 
 fn agent_home_dir() -> Option<PathBuf> {
-    if !crate::sys::is_elevated_setid()
-        && let Some(p) = std::env::var_os("ZPEEK_AGENT_HOME")
-        && !p.is_empty()
-    {
-        let pb = PathBuf::from(p);
-        if pb.is_absolute() && !crate::sys::is_volatile_tmp_path(&pb) {
-            return Some(pb);
-        }
+    if std::env::var_os("ZPEEK_AGENT_HOME").is_some_and(|p| !p.is_empty()) {
+        return crate::sys::env_abs_dir("ZPEEK_AGENT_HOME");
     }
     crate::sys::user_home_dir()
 }
 
 pub fn discover_agents() -> Vec<AgentTarget> {
     let Some(home) = agent_home_dir() else { return Vec::new() };
-    [
+    let is_link =
+        |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| crate::sys::is_symlink_or_reparse(&m));
+    const SPECS: [(&str, &str); 9] = [
         ("Claude Code", ".claude"),
         ("Codex", ".codex"),
         ("Cursor", ".cursor"),
@@ -83,23 +47,38 @@ pub fn discover_agents() -> Vec<AgentTarget> {
         ("OpenCode", ".config/opencode"),
         ("Aider", ".aider"),
         ("Raptor", ".raptor"),
-    ]
-    .into_iter()
-    .map(|(name, rel)| {
-        let root_dir = crate::sys::canonicalize_existing_prefix(&home.join(rel));
-        let root_present = root_dir.is_dir() && !crate::sys::is_volatile_tmp_path(&root_dir);
-        let skill_file = root_dir.join("skills/zenpeek/SKILL.md");
-        let skill_wired = root_present && is_wired_skill(&skill_file);
-        AgentTarget { name, root_dir, skill_file, root_present, skill_wired }
-    })
-    .collect()
+    ];
+    SPECS
+        .into_iter()
+        .map(|(name, rel)| {
+            let root_dir = crate::sys::canonicalize_existing_prefix(&home.join(rel));
+            let raw_skills = root_dir.join("skills");
+            let raw_skill_dir = raw_skills.join("zenpeek");
+            let skill_dir = crate::sys::canonicalize_existing_prefix(&raw_skill_dir);
+            let root_present = root_dir.is_dir()
+                && !crate::sys::is_volatile_tmp_path(&root_dir)
+                && !crate::sys::is_volatile_tmp_path(&skill_dir);
+            let skill_file = skill_dir.join("SKILL.md");
+            let skill_link_managed =
+                is_link(&raw_skills) || is_link(&raw_skill_dir) || is_link(&skill_file);
+            let skill_wired = root_present && is_wired_skill(&skill_file);
+            AgentTarget {
+                name,
+                root_dir,
+                skill_file,
+                root_present,
+                skill_wired,
+                skill_link_managed,
+            }
+        })
+        .collect()
 }
 
 fn read_skill_bounded(path: &Path) -> Option<String> {
     use std::io::Read as _;
-    let (f, _) = crate::sys::open_private_ro(path)?;
+    let f = crate::sys::open_trusted_config_ro(path)?;
     let mut s = String::new();
-    f.take(64 * 1024).read_to_string(&mut s).ok()?;
+    f.take(64 * 1024 + 1).read_to_string(&mut s).ok().filter(|&n| n <= 64 * 1024)?;
     Some(s)
 }
 
@@ -113,22 +92,32 @@ pub fn audit_and_optionally_fix(fix: bool, json: bool, out: &mut dyn Write) -> i
 
     if fix {
         for t in &mut targets {
-            if t.root_present
-                && !t.skill_wired
-                && fs::symlink_metadata(&t.skill_file).is_err()
+            if !t.root_present {
+                continue;
+            }
+            let sym_meta = fs::symlink_metadata(&t.skill_file);
+            let is_dangling_link = sym_meta.as_ref().is_ok_and(crate::sys::is_symlink_or_reparse)
+                && fs::metadata(&t.skill_file).is_err();
+            let can_write = matches!(sym_meta, Err(e) if e.kind() == io::ErrorKind::NotFound)
+                || is_dangling_link;
+            if is_dangling_link {
+                let _ = fs::remove_file(&t.skill_file);
+            }
+            if can_write
                 && atomic_write_private(&t.skill_file, "skill", EMBEDDED_SKILL_MD.as_bytes())
                     .is_ok()
             {
                 t.skill_wired = true;
                 fixed_count += 1;
+            } else if !t.skill_wired {
+                t.skill_wired = is_wired_skill(&t.skill_file);
             }
         }
     }
 
     if json {
-        let mut jb = crate::sys::JsonBuf::with_capacity(512);
-        jb.raw("{\"tool\":\"zpeek\"")
-            .kv_bool(",", "fix_applied", fix)
+        let mut jb = crate::sys::JsonBuf::root(512);
+        jb.kv_bool(",", "fix_applied", fix)
             .kv_u64(",", "newly_wired", fixed_count as u64)
             .raw(",\"agents\":[")
             .arr(&targets, |jb, t| {
@@ -148,16 +137,13 @@ pub fn audit_and_optionally_fix(fix: bool, json: bool, out: &mut dyn Write) -> i
             "not installed"
         } else if t.skill_wired {
             "WIRED"
+        } else if fs::metadata(&t.skill_file).is_ok() {
+            "custom/unrecognized file (kept; not overwritten)"
         } else {
             "missing skill (run `zpeek --audit-agents --fix`)"
         };
-        writeln!(
-            out,
-            "  {:<16} {:<44} {}",
-            t.name,
-            status,
-            crate::sys::sanitize_tty_str(&t.skill_file.display().to_string(), true)
-        )?;
+        let sp = crate::sys::sanitize_tty_str(&t.skill_file.display().to_string(), true);
+        writeln!(out, "  {:<16} {status:<44} {sp}", t.name)?;
     }
     if fix {
         writeln!(out, "wired {fixed_count} new agent skill(s).")?;
@@ -165,21 +151,57 @@ pub fn audit_and_optionally_fix(fix: bool, json: bool, out: &mut dyn Write) -> i
     Ok(())
 }
 
-pub fn unwire_all_agents(json: bool, out: &mut dyn Write) -> io::Result<usize> {
+fn can_unwire_target(t: &AgentTarget) -> bool {
+    if t.skill_link_managed {
+        return false;
+    }
+    let Ok(fm) = fs::symlink_metadata(&t.skill_file) else {
+        return false;
+    };
+    if !fm.is_file() || crate::sys::is_symlink_or_reparse(&fm) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let euid = crate::sys::euid();
+        if fm.uid() != euid {
+            return false;
+        }
+        let Some(dm) = t.skill_file.parent().and_then(|d| fs::symlink_metadata(d).ok()) else {
+            return false;
+        };
+        if dm.uid() != euid || (dm.mode() & 0o200) == 0 {
+            return false;
+        }
+    }
+    read_skill_bounded(&t.skill_file).is_some_and(|s| s == EMBEDDED_SKILL_MD)
+}
+
+pub fn count_or_unwire_agents(dry_run: bool) -> usize {
     let targets = discover_agents();
-    let mut removed = 0usize;
+    let mut n = 0usize;
     for t in &targets {
-        if read_skill_bounded(&t.skill_file).is_some_and(|s| s == EMBEDDED_SKILL_MD)
-            && fs::remove_file(&t.skill_file).is_ok()
-        {
-            removed += 1;
-            if let Some(skill_dir) = t.skill_file.parent() {
-                let _ = fs::remove_dir(skill_dir);
+        if can_unwire_target(t) {
+            if dry_run {
+                n += 1;
+            } else if fs::remove_file(&t.skill_file).is_ok() {
+                n += 1;
+                if let Some(skill_dir) = t.skill_file.parent() {
+                    let _ = fs::remove_dir(skill_dir);
+                }
             }
         }
     }
+    n
+}
+
+pub fn unwire_all_agents(json: bool, out: &mut dyn Write) -> io::Result<usize> {
+    let removed = count_or_unwire_agents(false);
     if json {
-        writeln!(out, "{{\"tool\":\"zpeek\",\"unwired\":{removed}}}")?;
+        let mut jb = crate::sys::JsonBuf::root(64);
+        jb.kv_u64(",", "unwired", removed as u64).raw("}\n");
+        out.write_all(jb.0.as_bytes())?;
     } else {
         writeln!(out, "zpeek --unwire-agents: removed {removed} skill file(s).")?;
     }

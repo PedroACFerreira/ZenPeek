@@ -43,6 +43,30 @@ fn human_bytes(b: u64) -> String {
     }
 }
 
+fn wildcard_match(pat: &[u8], txt: &[u8]) -> bool {
+    let (mut pi, mut ti, mut star_p, mut star_t) = (0usize, 0usize, None, 0usize);
+    while ti < txt.len() {
+        if pi < pat.len() && pat[pi] == txt[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == b'*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
 fn col_matches(name: &str, filters: &[String]) -> bool {
     if filters.is_empty() {
         return true;
@@ -50,14 +74,33 @@ fn col_matches(name: &str, filters: &[String]) -> bool {
     let nl = name.to_ascii_lowercase();
     filters.iter().any(|f| {
         let fl = f.to_ascii_lowercase();
-        if let Some(pref) = fl.strip_suffix('*') {
-            nl.starts_with(pref)
-        } else if let Some(suf) = fl.strip_prefix('*') {
-            nl.ends_with(suf)
-        } else {
-            nl == fl || nl.contains(&fl)
-        }
+        if fl.contains('*') { wildcard_match(fl.as_bytes(), nl.as_bytes()) } else { nl == fl }
     })
+}
+
+fn clean_text(s: &str, llm_compact: bool) -> String {
+    let san = sanitize_tty_str(s, true);
+    if !llm_compact || san.is_ascii() {
+        return san;
+    }
+    let mut out = String::with_capacity(san.len());
+    for ch in san.chars() {
+        match ch {
+            '…' => out.push_str("..."),
+            '—' | '–' => out.push_str("--"),
+            '≠' => out.push_str("!="),
+            c if c.is_ascii() => out.push(c),
+            c => {
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
+        }
+    }
+    out
+}
+
+fn clamp_text(s: &str, max_chars: usize, llm_compact: bool) -> String {
+    let clamped = clamp_cell_str(s, max_chars);
+    if llm_compact { clean_text(&clamped, true) } else { clamped }
 }
 
 pub fn render_xray(
@@ -87,34 +130,28 @@ fn render_xray_text(
         x.uncompressed_bytes.map(|u| format!(" -> {} uncomp", human_bytes(u))).unwrap_or_default();
     let cache_s = if x.cache_status == "hit" { " [cache:hit]" } else { "" };
 
+    let src_s = clean_text(&x.source_label, llm_compact);
+    let fb_s = human_bytes(x.file_bytes);
     writeln!(
         out,
-        "{bold}zpeek{reset} {}  [{} | {}{} | mode:{}{cache_s}]",
-        sanitize_tty_str(&x.source_label, true),
-        x.format,
-        human_bytes(x.file_bytes),
-        uncomp_s,
-        x.scan_mode,
+        "{bold}zpeek{reset} {src_s}  [{} | {fb_s}{uncomp_s} | mode:{}{cache_s}]",
+        x.format, x.scan_mode
     )?;
 
     if !x.partition_keys.is_empty() {
         let clean_pks: Vec<String> =
-            x.partition_keys.iter().map(|pk| sanitize_tty_str(pk, true)).collect();
+            x.partition_keys.iter().map(|pk| clean_text(pk, llm_compact)).collect();
         writeln!(out, "partitions: {}", clean_pks.join(", "))?;
     }
 
     if !x.hazards.is_empty() {
+        let sep = if llm_compact { "--" } else { "—" };
         writeln!(out, "{bold}hazards ({}):{reset}", x.hazards.len())?;
         for h in &x.hazards {
             let col_tag = if h.severity == "error" { red } else { yel };
-            writeln!(
-                out,
-                "  {col_tag}! {} [{}]{reset} {} — {}",
-                h.code,
-                h.severity,
-                sanitize_tty_str(&h.location, true),
-                sanitize_tty_str(&h.message, true),
-            )?;
+            let (loc, msg) =
+                (clean_text(&h.location, llm_compact), clean_text(&h.message, llm_compact));
+            writeln!(out, "  {col_tag}! {} [{}]{reset} {loc} {sep} {msg}", h.code, h.severity)?;
         }
     } else if rf.hazards_only {
         writeln!(out, "hazards: 0 (clean)")?;
@@ -148,13 +185,12 @@ fn render_one_table(
     };
     let rg_s = tbl.row_groups_or_pages.map(|n| format!(" | {n} rg/pages")).unwrap_or_default();
 
+    let tname = clean_text(&tbl.name, llm_compact);
     writeln!(
         out,
-        "{bold}{} `{}`{reset}  ({} | {} cols{rg_s})",
+        "{bold}{} `{tname}`{reset}  ({row_s} | {} cols{rg_s})",
         tbl.kind,
-        sanitize_tty_str(&tbl.name, true),
-        row_s,
-        tbl.columns.len(),
+        tbl.columns.len()
     )?;
 
     if !llm_compact {
@@ -180,7 +216,9 @@ fn render_one_table(
         };
         let dist_s = c.approx_distinct.map(|d| format!(" ~{d} uniq")).unwrap_or_default();
         let range_s = match (&c.min_val, &c.max_val) {
-            (Some(mn), Some(mx)) => format!(" [{mn} .. {mx}]"),
+            (Some(mn), Some(mx)) => {
+                format!(" [{} .. {}]", clean_text(mn, llm_compact), clean_text(mx, llm_compact))
+            }
             _ => String::new(),
         };
         let codec_s = c
@@ -190,19 +228,16 @@ fn render_one_table(
             .map(|cd| format!(" ({cd})"))
             .unwrap_or_default();
 
-        writeln!(
-            out,
-            "  - {:<24} {:<16}{pk}{codec_s}{null_s}{dist_s}{range_s}",
-            clamp_cell_str(&c.name, 24),
-            clamp_cell_str(&c.data_type, 16),
-        )?;
+        let (cn, ct) =
+            (clamp_text(&c.name, 24, llm_compact), clamp_text(&c.data_type, 16, llm_compact));
+        writeln!(out, "  - {cn:<24} {ct:<16}{pk}{codec_s}{null_s}{dist_s}{range_s}")?;
     }
 
     if matching_cols.len() > max_cols_shown {
+        let rem = matching_cols.len() - max_cols_shown;
         writeln!(
             out,
-            "  {dim}... +{} more columns (use `--columns <pattern>` or `--json`){reset}",
-            matching_cols.len() - max_cols_shown
+            "  {dim}... +{rem} more columns (use `--columns <pattern>` or `--json`){reset}"
         )?;
     }
 
@@ -213,15 +248,13 @@ fn render_one_table(
             let mut pairs = Vec::with_capacity(kept_indices.len() + 1);
             for &ci in &kept_indices {
                 if let (Some(col), Some(val)) = (tbl.columns.get(ci), srow.get(ci)) {
-                    pairs.push(format!(
-                        "{}={}",
-                        clamp_cell_str(&col.name, 18),
-                        clamp_cell_str(val, 32)
-                    ));
+                    let (cn, cv) =
+                        (clamp_text(&col.name, 18, llm_compact), clamp_text(val, 32, llm_compact));
+                    pairs.push(format!("{cn}={cv}"));
                 }
             }
             if matching_cols.len() > kept_indices.len() {
-                pairs.push("…".to_string());
+                pairs.push(if llm_compact { "...".to_string() } else { "…".to_string() });
             }
             writeln!(out, "    [{ri}] {}", pairs.join(", "))?;
         }
@@ -229,7 +262,7 @@ fn render_one_table(
     Ok(())
 }
 
-fn render_xray_json(x: &DatasetXray, rf: &RenderFilter, out: &mut dyn Write) -> io::Result<()> {
+pub fn format_xray_json(x: &DatasetXray, rf: &RenderFilter) -> String {
     let mut jb = JsonBuf::with_capacity(4096);
     jb.raw("{\"schema_version\":1,\"tool\":\"zpeek\"")
         .kv_str(",", "source", &x.source_label)
@@ -296,8 +329,14 @@ fn render_xray_json(x: &DatasetXray, rf: &RenderFilter, out: &mut dyn Write) -> 
                 .raw("]}");
         });
     }
-    jb.raw("]}\n");
-    out.write_all(jb.0.as_bytes())
+    jb.raw("]}");
+    jb.0
+}
+
+fn render_xray_json(x: &DatasetXray, rf: &RenderFilter, out: &mut dyn Write) -> io::Result<()> {
+    let mut s = format_xray_json(x, rf);
+    s.push('\n');
+    out.write_all(s.as_bytes())
 }
 
 pub fn render_diff(
@@ -306,10 +345,12 @@ pub fn render_diff(
     out: &mut dyn Write,
 ) -> io::Result<()> {
     if mode == OutputMode::Json {
-        let mut jb = JsonBuf::with_capacity(512);
-        jb.raw("{\"schema_version\":1,\"mode\":\"diff\"")
+        let mut jb = JsonBuf::root(512);
+        jb.kv_str(",", "mode", "diff")
             .kv_str(",", "left", &rep.left_label)
             .kv_str(",", "right", &rep.right_label)
+            .kv_str(",", "left_format", &rep.left_format)
+            .kv_str(",", "right_format", &rep.right_format)
             .kv_u64(",", "unchanged_columns", rep.unchanged_columns as u64)
             .kv_opt_u64(",", "left_rows", rep.left_rows)
             .kv_opt_u64(",", "right_rows", rep.right_rows)
@@ -324,13 +365,14 @@ pub fn render_diff(
         return out.write_all(jb.0.as_bytes());
     }
 
+    let llm_compact = mode == OutputMode::Llm;
     let left_rows_lbl = rep.left_rows.map_or_else(|| "?".to_string(), |r| r.to_string());
     let right_rows_lbl = rep.right_rows.map_or_else(|| "?".to_string(), |r| r.to_string());
     writeln!(
         out,
         "zpeek diff: {} ({left_rows_lbl} rows) -> {} ({right_rows_lbl} rows)  [{} unchanged cols]",
-        sanitize_tty_str(&rep.left_label, true),
-        sanitize_tty_str(&rep.right_label, true),
+        clean_text(&rep.left_label, llm_compact),
+        clean_text(&rep.right_label, llm_compact),
         rep.unchanged_columns,
     )?;
     if rep.deltas.is_empty() {
@@ -341,8 +383,8 @@ pub fn render_diff(
             out,
             "  {:<16} {:<28} {}",
             d.kind,
-            sanitize_tty_str(&d.target, true),
-            sanitize_tty_str(&d.detail, true),
+            clean_text(&d.target, llm_compact),
+            clean_text(&d.detail, llm_compact),
         )?;
     }
     Ok(())

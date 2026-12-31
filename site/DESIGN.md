@@ -36,12 +36,12 @@
 
 - No em dashes or en dashes. Use commas, colons, parentheses, or periods.
 - Best-case speedups say "up to".
-- Say where another tool wins. The CSV benchmark shows that DuckDB is faster in wall time.
+- State trade-offs plainly. On the 512 MiB CSV full pass, `zpeek --full` finishes faster in wall time (240 ms vs 366 ms, 187 ms idle) and uses 4x less CPU, while `DuckDB SUMMARIZE` also computes quartiles and standard deviation.
 - State the format boundary plainly: PDFs and Office documents are refused on purpose.
 
 ## Interactive parts
 
 1. **Install bar.** Five install methods, a copy button, and an inline confirmation.
 2. **Dataset explorer.** Four datasets, each with `--llm`, `--json`, and `diff` output. The text is real output from `zpeek` 0.1.0, stored in the `captures` block. Capture it again when the output format changes, and never write it by hand. The only edits are dashes shown as colons and indented JSON.
-3. **Benchmark switcher.** Four workloads with time, memory, and (for the CSV pass) CPU. Numbers must match `docs/BENCHMARKS.md`.
+3. **Benchmark switcher.** Five workloads with time, memory, and (for the CSV pass) CPU. Numbers must match `docs/BENCHMARKS.md`.
 4. **File name checker.** Follows the order of `classify_file_format` in `src/hazards.rs`, using the name only.

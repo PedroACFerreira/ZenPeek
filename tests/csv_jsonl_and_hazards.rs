@@ -61,4 +61,52 @@ fn pclmulqdq_csv_quoted_newlines_and_all_pipeline_hazards() {
     let diff = diff_datasets(&x1, &x2);
     assert!(diff.deltas.iter().any(|c| c.kind == "removed_column" && c.target == "legacy"));
     assert!(diff.deltas.iter().any(|c| c.kind == "added_column" && c.target == "currency"));
+
+    // 5. UTF-16LE/BE BOM CSV, CR-only CSV, single-line `a;b;c` delimiter, and LEADING_ZERO_ID
+    let mut u16le = vec![0xFF, 0xFE];
+    for ch in "zip;city\n00142;Lisbon\n02139;Cambridge\n".encode_utf16() {
+        u16le.extend_from_slice(&ch.to_le_bytes());
+    }
+    let u16_p = scratch.path().join("utf16le.csv");
+    fs::write(&u16_p, &u16le).unwrap();
+    let x_u16 = inspect_target(&u16_p, true, false).unwrap();
+    assert_eq!(x_u16.tables[0].row_count, Some(2));
+    assert_eq!(x_u16.tables[0].columns.len(), 2);
+    assert!(x_u16.hazards.iter().any(|h| h.code == "BOM_PREFIX"));
+    assert!(x_u16.hazards.iter().any(|h| h.code == "LEADING_ZERO_ID"));
+
+    let cr_p = scratch.path().join("classic_mac.csv");
+    fs::write(&cr_p, b"k,v\r1,10.0000\r2,20.5\r").unwrap();
+    let x_cr = inspect_target(&cr_p, true, false).unwrap();
+    assert_eq!(x_cr.tables[0].row_count, Some(2));
+    assert!(x_cr.hazards.iter().any(|h| h.code == "CR_ONLY_LINE_ENDINGS"));
+    assert_eq!(x_cr.tables[0].columns[1].min_val.as_deref(), Some("10"));
+
+    let hdr_only = scratch.path().join("hdr_semi.csv");
+    fs::write(&hdr_only, b"a;b;c").unwrap();
+    let x_hdr = inspect_target(&hdr_only, true, false).unwrap();
+    assert_eq!(x_hdr.tables[0].columns.len(), 3);
+
+    // 6. Top-level JSON arrays (`[...]`, including `.json.gz`), atomic NaN/Infinity rollback, & WIDE_SCHEMA > 256 keys
+    let arr_gz = scratch.path().join("items.json.gz");
+    let mut gze = GzEncoder::new(Vec::new(), Compression::fast());
+    gze.write_all(b"[\n  {\"id\": 1, \"val\": 2.5},\n  {\"id\": 2, \"val\": 4.0}\n]\n").unwrap();
+    fs::write(&arr_gz, gze.finish().unwrap()).unwrap();
+    let x_arr = inspect_target(&arr_gz, true, false).unwrap();
+    assert_eq!(x_arr.tables[0].row_count, Some(2));
+    assert_eq!(x_arr.tables[0].columns.len(), 2);
+
+    let nan_jl = scratch.path().join("nan_wide.jsonl");
+    let mut wide_obj = String::from("{");
+    for k in 0..260 {
+        if k > 0 {
+            wide_obj.push(',');
+        }
+        wide_obj.push_str(&format!("\"k{k}\":{k}"));
+    }
+    wide_obj.push_str("}\n{\"k0\":1,\"poison_only\":NaN,\"trunc\":\n");
+    fs::write(&nan_jl, wide_obj.as_bytes()).unwrap();
+    let x_nw = inspect_target(&nan_jl, true, false).unwrap();
+    assert!(x_nw.hazards.iter().any(|h| h.code == "WIDE_SCHEMA"));
+    assert!(!x_nw.tables[0].columns.iter().any(|c| c.name == "poison_only"));
 }

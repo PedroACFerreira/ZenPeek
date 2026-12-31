@@ -11,7 +11,7 @@
 - `src/simd.rs`, `src/sketch.rs`: SIMD scanning, HyperLogLog, shared result types.
 - `src/render.rs`, `src/diff.rs`: text, `--llm`, JSON schema v1, and dataset diff.
 - `src/cache.rs`, `src/auth.rs`, `src/sys.rs`: authenticated result cache, private files, positional reads, thread limits.
-- `src/agents.rs`, `src/telemetry.rs`: skill file wiring, opt-in local counters.
+- `src/agents.rs`, `src/self_update.rs`, `src/telemetry.rs`: skill file wiring, verified `--update` and 24-hour standalone auto-update checks, and opt-in local counters.
 - `tests/`: differential, corruption, safety, and regression tests. They call `python3` (with `pyarrow`), `duckdb`, and `sqlite3`.
 
 ## Invariants

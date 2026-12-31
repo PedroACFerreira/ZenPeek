@@ -56,10 +56,18 @@ for rel in targets:
         sys.exit(print(f"error: refusing symlink target outside repo for {rel}: {wt}", file=sys.stderr) or 1)
     resolved.append((rel, wt))
 
+def pages_slug(s: str) -> str:
+    owner, repo = s.split("/", 1)
+    return f"{owner.lower()}.github.io/{repo}"
+
+old_pages, ph_pages = pages_slug(old_slug), pages_slug(placeholder)
+
 if arg == "--check":
     if desynced := [r for r in required if old_slug not in (root / r).read_text("utf-8")]:
         sys.exit(print(f"FAIL: target files out of sync with current slug '{old_slug}': {desynced}", file=sys.stderr) or 1)
-    unmanaged, check_slugs = [], sorted({old_slug.lower(), placeholder.lower()})
+    if old_pages not in (root / "site/index.html").read_text("utf-8"):
+        sys.exit(print(f"FAIL: site/index.html out of sync with GitHub Pages URL '{old_pages}'", file=sys.stderr) or 1)
+    unmanaged, check_slugs = [], sorted({old_slug.lower(), placeholder.lower(), old_pages.lower(), ph_pages.lower()})
     for cur, dirs, files in os.walk(root):
         dirs[:] = sorted(d for d in dirs if d not in {".git", "target", "tests"})
         for fn in sorted(files):
@@ -75,8 +83,10 @@ if arg == "--check":
     sys.exit(0)
 
 slugs = tuple(dict.fromkeys((old_slug, placeholder)))
+new_pages = pages_slug(arg)
+pages_map = {pages_slug(s): new_pages for s in slugs} | {pages_slug(s).lower(): new_pages for s in slugs}
 spaced_map = {s.replace("/", " / ").lower(): arg.replace("/", " / ").lower() for s in slugs} | {s.replace("/", " / "): arg.replace("/", " / ") for s in slugs}
-slug_map = spaced_map | {s.lower(): arg.lower() for s in slugs} | {s: arg for s in slugs}
+slug_map = pages_map | spaced_map | {s.lower(): arg.lower() for s in slugs} | {s: arg for s in slugs}
 slug_re = re.compile("|".join(re.escape(k) for k in sorted(slug_map, key=len, reverse=True)))
 ordered = [x for x in resolved if x[0] != "Cargo.toml"] + [x for x in resolved if x[0] == "Cargo.toml"]
 updated = 0

@@ -20,4 +20,4 @@ pub mod tabular;
 pub mod telemetry;
 pub mod tools;
 
-pub use tools::{InspectError, inspect_target};
+pub use tools::{InspectError, inspect_target, inspect_target_with_samples};

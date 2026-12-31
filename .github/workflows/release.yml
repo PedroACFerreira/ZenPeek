@@ -159,6 +159,39 @@ jobs:
             *-apple-darwin)
               codesign --force --sign - "$stage/$exe"
               codesign --verify --verbose "$stage/$exe" ;;
+            *-windows-msvc)
+              python - "$stage/$exe" <<'PY'
+          import struct, sys
+          b = open(sys.argv[1], "rb").read()
+          pe = struct.unpack_from("<I", b, 0x3C)[0]
+          opt = pe + 24
+          magic = struct.unpack_from("<H", b, opt)[0]
+          dd_off = opt + (112 if magic == 0x20B else 96)
+          imp_rva, _ = struct.unpack_from("<II", b, dd_off + 8)
+          nsec = struct.unpack_from("<H", b, pe + 6)[0]
+          soh = struct.unpack_from("<H", b, pe + 20)[0]
+          sec_off = opt + soh
+          secs = [struct.unpack_from("<8sIIIIIIHHI", b, sec_off + i * 40) for i in range(nsec)]
+          def r2o(rva):
+              for _, vsz, va, rsz, ptr, *_ in secs:
+                  if va <= rva < va + max(vsz, rsz):
+                      return ptr + (rva - va)
+              return None
+          dlls, pos = [], r2o(imp_rva) if imp_rva else None
+          while pos is not None and pos + 20 <= len(b):
+              _, _, _, name_rva, _ = struct.unpack_from("<IIIII", b, pos)
+              if name_rva == 0:
+                  break
+              no = r2o(name_rva)
+              end = b.index(0, no)
+              dlls.append(b[no:end].decode("ascii", "replace"))
+              pos += 20
+          bad = [d for d in dlls if d.lower().startswith(("vcruntime140", "msvcp140", "api-ms-win-crt-"))]
+          if bad:
+              sys.exit(f"error: {sys.argv[1]} dynamically links MSVC CRT DLLs: {bad}")
+          print("verified static Windows CRT imports:", dlls)
+          PY
+              ;;
           esac
 
           if [ "$TARGET" = "aarch64-apple-darwin" ] && [ "$(uname -m)" != "arm64" ]; then

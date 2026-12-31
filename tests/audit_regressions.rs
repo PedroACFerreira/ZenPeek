@@ -1224,3 +1224,1178 @@ fn round7_parallel_csv_and_jsonl_full_exact_bijection_with_sequential() {
     assert_eq!(par_eof.tables[0].columns[2].min_val, seq_eof.tables[0].columns[2].min_val);
     assert!(par_eof.hazards.iter().any(|h| h.code == "UNCLOSED_QUOTE"));
 }
+
+#[test]
+fn round8_parquet_blob_dec256_sqlite_check_wide_cr_and_readonly_stats() {
+    let scratch = TestScratchDir::new("r8-regressions");
+    let zpeek_exe = env!("CARGO_BIN_EXE_zpeek");
+
+    // 1. Wide (> 4 KiB first line) CR-only CSV & JSONL must normalize `\r` cleanly
+    let wide_cr_csv = scratch.path().join("wide_cr.csv");
+    let mut csv_bytes = (1..=500).map(|i| format!("col_{i:06}")).collect::<Vec<_>>().join(",");
+    assert!(csv_bytes.len() > 4500);
+    csv_bytes.push('\r');
+    for r in 1..=5 {
+        let row = (1..=500).map(|i| format!("{}", r * 1000 + i)).collect::<Vec<_>>().join(",");
+        csv_bytes.push_str(&row);
+        csv_bytes.push('\r');
+    }
+    fs::write(&wide_cr_csv, csv_bytes.as_bytes()).unwrap();
+    let cx = zenpeek::tabular::xray_csv_file(&wide_cr_csv, b',', false).unwrap();
+    assert_eq!(cx.tables[0].row_count, Some(5));
+    assert!(cx.hazards.iter().any(|h| h.code == "CR_ONLY_LINE_ENDINGS"));
+
+    let wide_cr_jl = scratch.path().join("wide_cr.jsonl");
+    let pad = "a".repeat(5000);
+    let jl_bytes = format!("{{\"id\":1,\"pad\":\"{pad}\"}}\r{{\"id\":2,\"pad\":\"b\"}}\r");
+    fs::write(&wide_cr_jl, jl_bytes.as_bytes()).unwrap();
+    let jx = inspect_target(&wide_cr_jl, false, false).unwrap();
+    assert_eq!(jx.tables[0].row_count, Some(2));
+    assert!(jx.hazards.iter().any(|h| h.code == "CR_ONLY_LINE_ENDINGS"));
+
+    // 2. `--stats` must NEVER create `telemetry.lock` even when `telemetry.jsonl` exists
+    let tdir = scratch.path().join("ro_telem");
+    fs::create_dir_all(&tdir).unwrap();
+    fs::write(
+        tdir.join("telemetry.jsonl"),
+        b"{\"ts\":1,\"format\":\"csv\",\"bytes\":100,\"cols\":2,\"hazards\":0,\"us\":50,\"cache\":\"miss\"}\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tdir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(tdir.join("telemetry.jsonl"), fs::Permissions::from_mode(0o600))
+            .unwrap();
+    }
+    let st_out = Command::new(zpeek_exe)
+        .args(["--stats", "--json"])
+        .env("ZPEEK_CACHE_DIR", &tdir)
+        .env_remove("ZPEEK_TELEMETRY")
+        .env("ZPEEK_NO_AUTO_UPDATE", "1")
+        .output()
+        .unwrap();
+    assert!(st_out.status.success());
+    assert!(
+        !tdir.join("telemetry.lock").exists(),
+        "--stats created telemetry.lock when telemetry was disabled"
+    );
+
+    // 3. SQLite `INTEGER CHECK(id > 0) PRIMARY KEY` (no whitespace before `(`) preserves rowid alias
+    if has_ref_tool("sqlite3", &["--version"]) {
+        let db = scratch.path().join("check_ipk.sqlite");
+        let st = Command::new("sqlite3")
+            .arg(&db)
+            .arg("CREATE TABLE items (label TEXT DEFAULT('x'), id INTEGER CHECK(id > 0) PRIMARY KEY); INSERT INTO items VALUES ('bolt', 777);")
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let sx = inspect_target(&db, false, false).unwrap();
+        assert_eq!(sx.tables[0].columns[0].data_type, "TEXT");
+        assert_eq!(sx.tables[0].columns[1].data_type, "INTEGER");
+        assert_eq!(sx.tables[0].sample_rows[0], vec!["bolt".to_string(), "777".to_string()]);
+    }
+
+    // 4. Parquet `binary`, `fixed_binary[4]`, and `decimal256(50, 2)` (negative + positive)
+    if has_ref_tool("python3", &["-c", "import pyarrow.parquet"]) {
+        let pq = scratch.path().join("blob_dec256.parquet");
+        let py = r#"
+import sys, pyarrow as pa, pyarrow.parquet as pq
+from decimal import Decimal
+tbl = pa.table({
+    "raw": pa.array([b"\x00\x01\x02\x03", b"\x00\x00\x00\x00"], type=pa.binary()),
+    "fix": pa.array([b"\x00\x01\x02\x03", b"\x04\x05\x06\x07"], type=pa.binary(4)),
+    "amt": pa.array([Decimal("-9.50"), Decimal("1.23")], type=pa.decimal256(50, 2)),
+})
+pq.write_table(tbl, sys.argv[1])
+"#;
+        let pst = Command::new("python3").args(["-c", py]).arg(&pq).status().unwrap();
+        assert!(pst.success());
+        let px = inspect_target(&pq, false, false).unwrap();
+        assert!(
+            !px.hazards.iter().any(|h| h.code == "EMBEDDED_NUL"),
+            "binary/decimal256 columns must not raise false EMBEDDED_NUL: {:?}",
+            px.hazards
+        );
+        assert_eq!(px.tables[0].sample_rows[0][0], "0x00010203");
+        assert_eq!(px.tables[0].sample_rows[0][1], "0x00010203");
+        assert_eq!(px.tables[0].sample_rows[0][2], "-9.50");
+        assert_eq!(px.tables[0].sample_rows[1][2], "1.23");
+        assert_eq!(px.tables[0].columns[2].min_val.as_deref(), Some("-9.50"));
+        assert_eq!(px.tables[0].columns[2].max_val.as_deref(), Some("1.23"));
+    }
+
+    // 5. Malformed Arrow IPC `Time` `bitWidth` (`8` or `16`) never panics on plain or dictionary columns
+    if has_ref_tool("python3", &["-c", "import pyarrow.feather"]) {
+        let base_arrow = scratch.path().join("time64_base.arrow");
+        let py_arrow = r#"
+import sys, pyarrow as pa, pyarrow.ipc as ipc
+t64 = pa.array([1_000_000, 2_000_000], type=pa.time64("us"))
+dt64 = pa.DictionaryArray.from_arrays(pa.array([0, 1], type=pa.int8()), t64)
+tbl = pa.table({"t": t64, "dt": dt64})
+with ipc.new_file(sys.argv[1], tbl.schema) as w:
+    w.write_table(tbl)
+"#;
+        let ast = Command::new("python3").args(["-c", py_arrow]).arg(&base_arrow).status().unwrap();
+        assert!(ast.success());
+        let orig = std::fs::read(&base_arrow).unwrap();
+        for bad_bits in [8i32, 16i32] {
+            let mut mutated = orig.clone();
+            let needle = 64i32.to_le_bytes();
+            let repl = bad_bits.to_le_bytes();
+            let mut i = 0;
+            while i + 4 <= mutated.len() {
+                if mutated[i..i + 4] == needle {
+                    mutated[i..i + 4].copy_from_slice(&repl);
+                    i += 4;
+                } else {
+                    i += 1;
+                }
+            }
+            let bad_path = scratch.path().join(format!("bad_time_{bad_bits}.arrow"));
+            std::fs::write(&bad_path, &mutated).unwrap();
+            let res = inspect_target(&bad_path, false, true);
+            assert!(res.is_ok(), "malformed Time bitWidth={bad_bits} panicked or failed: {res:?}");
+        }
+    }
+}
+
+#[test]
+fn round_c1_rss_bounds_arrow_footer_too_large_unwire_and_stats_ro() {
+    let scratch = TestScratchDir::new("zp-round-c1");
+    let zpeek_exe = env!("CARGO_BIN_EXE_zpeek");
+
+    // 1. Arrow IPC oversized footer (> 6 MiB inside >= 10 MiB file) emits `FOOTER_TOO_LARGE`
+    let big_arrow = scratch.path().join("huge_footer.arrow");
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = std::fs::File::create(&big_arrow).unwrap();
+        f.write_all(b"ARROW1\0\0").unwrap();
+        f.seek(SeekFrom::Start(10 * 1024 * 1024 - 10)).unwrap();
+        f.write_all(&7_000_000i32.to_le_bytes()).unwrap();
+        f.write_all(b"ARROW1").unwrap();
+    }
+    let ax = inspect_target(&big_arrow, false, true).unwrap();
+    assert!(
+        ax.hazards.iter().any(|h| h.code == "FOOTER_TOO_LARGE"),
+        "expected FOOTER_TOO_LARGE on >6 MiB Arrow footer, got: {:?}",
+        ax.hazards
+    );
+
+    // 2. JSONL line with > 1,024 duplicate pairs + trailing real field + malformed rollback
+    let dense_jsonl = scratch.path().join("dense_pairs.jsonl");
+    {
+        let mut line = String::from("{");
+        for _ in 0..2000 {
+            line.push_str("\"\":0,");
+        }
+        line.push_str("\"target_col\":42}\n{\"uncommitted_col\":99,");
+        for _ in 0..1500 {
+            line.push_str("\"\":0,");
+        }
+        line.push_str("BROKEN}\n");
+        std::fs::write(&dense_jsonl, line.as_bytes()).unwrap();
+    }
+    let jx = inspect_target(&dense_jsonl, true, true).unwrap();
+    assert_eq!(jx.tables[0].row_count, Some(2));
+    assert!(jx.hazards.iter().any(|h| h.code == "MALFORMED_JSONL"));
+    assert!(
+        !jx.tables[0].columns.iter().any(|c| c.name == "uncommitted_col"),
+        "malformed line >1024 pairs must roll back staged pairs without mutating schema"
+    );
+    assert!(
+        jx.tables[0]
+            .columns
+            .iter()
+            .any(|c| c.name == "target_col" && c.max_val.as_deref() == Some("42")),
+        "expected target_col=42 after >1024 pairs: {:?}",
+        jx.tables[0].columns
+    );
+
+    // 3. `clamp_cell_str` on 1.99 MiB control-byte string matches exact clamp output without multi-MB blowup
+    let ctrl_cell = "\x01".repeat(1_990_000);
+    let clamped = zenpeek::sys::clamp_cell_str(&ctrl_cell, 40);
+    assert!(
+        clamped.starts_with("\\x01\\x01\\x01\\x01\\x01\\x01") && clamped.ends_with("…[1990000B]"),
+        "unexpected clamped cell: {clamped}"
+    );
+
+    // 4. `--audit-agents --fix` and `--unwire-agents` preserve user-modified SKILL.md
+    let ag_home = scratch.path().join("ag_home");
+    std::fs::create_dir_all(ag_home.join(".claude")).unwrap();
+    let _ = Command::new(zpeek_exe)
+        .env("ZPEEK_AGENT_HOME", &ag_home)
+        .env("ZPEEK_NO_AUTO_UPDATE", "1")
+        .args(["--audit-agents", "--fix"])
+        .output()
+        .unwrap();
+    let skill_p = ag_home.join(".claude/skills/zenpeek/SKILL.md");
+    let mut custom = std::fs::read_to_string(&skill_p).unwrap();
+    custom.push_str("\n# User customization\n");
+    std::fs::write(&skill_p, &custom).unwrap();
+    let _ = Command::new(zpeek_exe)
+        .env("ZPEEK_AGENT_HOME", &ag_home)
+        .env("ZPEEK_NO_AUTO_UPDATE", "1")
+        .args(["--audit-agents", "--fix"])
+        .output()
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&skill_p).unwrap(), custom);
+    let _ = Command::new(zpeek_exe)
+        .env("ZPEEK_AGENT_HOME", &ag_home)
+        .env("ZPEEK_NO_AUTO_UPDATE", "1")
+        .arg("--unwire-agents")
+        .output()
+        .unwrap();
+    assert!(skill_p.is_file(), "--unwire-agents must preserve user-modified SKILL.md");
+
+    // 5. Custom ZPEEK_CACHE_DIR tightened to 0700 and `--stats` never mutates 0400 file permissions
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let custom_cache = scratch.path().join("custom_zp_cache");
+        std::fs::create_dir_all(&custom_cache).unwrap();
+        std::fs::set_permissions(&custom_cache, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let csv_p = scratch.path().join("mini.csv");
+        std::fs::write(&csv_p, b"a,b\n1,2\n").unwrap();
+        let run1 = Command::new(zpeek_exe)
+            .env("ZPEEK_CACHE_DIR", &custom_cache)
+            .env("ZPEEK_TELEMETRY", "1")
+            .env("ZPEEK_NO_AUTO_UPDATE", "1")
+            .arg(&csv_p)
+            .output()
+            .unwrap();
+        assert!(run1.status.success());
+        assert_eq!(
+            std::fs::metadata(&custom_cache).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "custom ZPEEK_CACHE_DIR must be tightened to 0700"
+        );
+        let tfile = custom_cache.join("telemetry.jsonl");
+        assert!(tfile.is_file());
+        std::fs::set_permissions(&tfile, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let st = Command::new(zpeek_exe)
+            .env("ZPEEK_CACHE_DIR", &custom_cache)
+            .env("ZPEEK_NO_AUTO_UPDATE", "1")
+            .arg("--stats")
+            .output()
+            .unwrap();
+        assert!(st.status.success());
+        assert_eq!(
+            std::fs::metadata(&tfile).unwrap().permissions().mode() & 0o777,
+            0o400,
+            "zpeek --stats mutated file permissions on disk"
+        );
+    }
+
+    // 6. Round-D1 adversarial Parquet & Arrow IPC bounds:
+    //    (a) Hostile FIXED_LEN_BYTE_ARRAY(1_000_000_000) BYTE_STREAM_SPLIT ~200B file (no 2 GiB OOM)
+    //        and 48 MiB sparse FIXED_LEN_BYTE_ARRAY(16_000_000) BYTE_STREAM_SPLIT (< 50ms, WIDE_CELL_TRAP).
+    //    (b) 50,000-SchemaElement streaming Parquet schema emits WIDE_SCHEMA under < 12 MiB RSS.
+    //    (c) Multi-RowGroup / multi-RecordBatch i64::MAX counters saturate instead of panicking or wrapping to 0.
+    let push_uvar = |out: &mut Vec<u8>, mut v: u64| {
+        while v >= 0x80 {
+            out.push(((v as u8) & 0x7f) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    };
+    let push_zz = |out: &mut Vec<u8>, v: i64| {
+        push_uvar(out, ((v << 1) ^ (v >> 63)) as u64);
+    };
+
+    // (6a) 200B hostile BSS & 48 MiB sparse BSS
+    let build_bss_pq = |type_len: i64, uncomp_sz: i64, num_vals: i64, sparse_mid: u64| -> Vec<u8> {
+        let mut f = b"PAR1".to_vec();
+        // DataPageV1 header: 1:type=0, 2:uncomp, 3:comp=uncomp, 5:hdr(1:num_values, 2:enc=9(BSS), 3:def=3, 4:rep=3)
+        let mut ph = vec![0x15, 0x00, 0x15];
+        push_zz(&mut ph, uncomp_sz);
+        ph.push(0x15);
+        push_zz(&mut ph, uncomp_sz);
+        ph.push(0x2c);
+        ph.push(0x15);
+        push_zz(&mut ph, num_vals);
+        ph.extend_from_slice(&[0x15, 18, 0x15, 0x06, 0x15, 0x06, 0x00, 0x00]);
+        f.extend_from_slice(&ph);
+        if sparse_mid > 0 {
+            f.resize(f.len() + sparse_mid as usize, 0);
+        }
+        let fstart = f.len();
+        let mut m = vec![0x15, 0x02, 0x19, 0x2c, 0x48, 0x01, b's', 0x15, 0x02, 0x00];
+        // Leaf: 1:type=7(FIXED_LEN_BYTE_ARRAY), 2:type_length, 3:rep=0(REQ), 4:name="b"
+        m.extend_from_slice(&[0x15, 14, 0x15]);
+        push_zz(&mut m, type_len);
+        m.extend_from_slice(&[0x15, 0x00, 0x18, 0x01, b'b', 0x00, 0x16]);
+        push_zz(&mut m, num_vals);
+        m.extend_from_slice(&[0x19, 0x1c, 0x19, 0x1c, 0x26, 0x08, 0x1c, 0x15, 14]);
+        m.extend_from_slice(&[0x19, 0x15, 18, 0x19, 0x18, 0x01, b'b', 0x15, 0x00, 0x16]);
+        push_zz(&mut m, num_vals);
+        m.push(0x16);
+        push_zz(&mut m, uncomp_sz);
+        m.push(0x16);
+        push_zz(&mut m, uncomp_sz);
+        m.extend_from_slice(&[0x26, 0x08, 0x00, 0x00, 0x16]);
+        push_zz(&mut m, uncomp_sz);
+        m.push(0x16);
+        push_zz(&mut m, num_vals);
+        m.extend_from_slice(&[0x00, 0x00]);
+        f.extend_from_slice(&m);
+        let flen = (f.len() - fstart) as u32;
+        f.extend_from_slice(&flen.to_le_bytes());
+        f.extend_from_slice(b"PAR1");
+        f
+    };
+    let bss_tiny = scratch.path().join("bss_2gib.parquet");
+    std::fs::write(&bss_tiny, build_bss_pq(1_000_000_000, 2_000_000_000, 2, 0)).unwrap();
+    let bx1 = inspect_target(&bss_tiny, false, true).unwrap();
+    assert_eq!(bx1.tables[0].row_count, Some(2));
+
+    let bss_sparse = scratch.path().join("bss_sparse48m.parquet");
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let head_foot = build_bss_pq(16_000_000, 48_000_000, 3, 0);
+        // Split right before footer (find footer length from last 8 bytes)
+        let flen = u32::from_le_bytes(
+            head_foot[head_foot.len() - 8..head_foot.len() - 4].try_into().unwrap(),
+        ) as usize;
+        let split = head_foot.len() - 8 - flen;
+        let mut sf = std::fs::File::create(&bss_sparse).unwrap();
+        sf.write_all(&head_foot[..split]).unwrap();
+        sf.seek(SeekFrom::Start(48_500_000)).unwrap();
+        sf.write_all(&head_foot[split..]).unwrap();
+    }
+    let t_bss = std::time::Instant::now();
+    let bx2 = inspect_target(&bss_sparse, false, true).unwrap();
+    assert!(t_bss.elapsed().as_millis() < 250, "sparse BSS took {:?}", t_bss.elapsed());
+    assert!(bx2.hazards.iter().any(|h| h.code == "WIDE_CELL_TRAP"));
+
+    // (6b) 50,000-column SchemaElement list + 3-RowGroup i64::MAX accumulator saturation
+    let wide50k = scratch.path().join("schema50k_ovf.parquet");
+    {
+        let mut f = b"PAR1".to_vec();
+        let fstart = f.len();
+        let mut m = vec![0x15, 0x02, 0x19, 0xfc]; // field 2: list<struct>, large len
+        push_uvar(&mut m, 50_001);
+        // root: name="s", num_children=50_000
+        m.extend_from_slice(&[0x48, 0x01, b's', 0x15]);
+        push_zz(&mut m, 50_000);
+        m.push(0x00);
+        for _ in 0..50_000 {
+            // 1:type=2(INT64), 3:rep=1(OPT), 4:name="a"
+            m.extend_from_slice(&[0x15, 0x04, 0x25, 0x02, 0x18, 0x01, b'a', 0x00]);
+        }
+        m.push(0x16); // 3:num_rows = i64::MAX
+        push_zz(&mut m, i64::MAX);
+        m.extend_from_slice(&[0x19, 0x3c]); // 4:row_groups len=3
+        for _ in 0..3 {
+            m.extend_from_slice(&[
+                0x19, 0x1c, 0x3c, 0x15, 0x04, 0x29, 0x18, 0x01, b'a', 0x15, 0x00,
+            ]);
+            m.push(0x16); // 5:num_values = i64::MAX
+            push_zz(&mut m, i64::MAX);
+            m.push(0x16); // 6:total_uncompressed_size = i64::MAX
+            push_zz(&mut m, i64::MAX);
+            m.push(0x16); // 7:total_compressed_size = i64::MAX
+            push_zz(&mut m, i64::MAX);
+            // 12:statistics (delta 5 -> 0x5c): 3:null_count (field 3 i64 -> 0x36) = i64::MAX
+            m.extend_from_slice(&[0x5c, 0x36]);
+            push_zz(&mut m, i64::MAX);
+            m.extend_from_slice(&[0x00, 0x00, 0x00, 0x16, 0x00, 0x16, 0x02, 0x00]);
+        }
+        m.push(0x00);
+        f.extend_from_slice(&m);
+        let flen = (f.len() - fstart) as u32;
+        f.extend_from_slice(&flen.to_le_bytes());
+        f.extend_from_slice(b"PAR1");
+        std::fs::write(&wide50k, f).unwrap();
+    }
+    let wx50 = inspect_target(&wide50k, false, true).unwrap();
+    assert!(wx50.hazards.iter().any(|h| h.code == "WIDE_SCHEMA"));
+    assert_eq!(wx50.tables[0].columns.len(), 4096);
+    assert_eq!(wx50.uncompressed_bytes, Some(u64::MAX));
+    assert_eq!(
+        wx50.tables[0].columns[0].null_count, None,
+        "overflowed i64::MAX * 3 null_count must invalidate rather than wrap to i64::MAX - 2"
+    );
+
+    // (6c) Arrow IPC stream with 3 RecordBatches patched to length=i64::MAX & null_count=i64::MAX
+    if has_ref_tool("python3", &["-c", "import pyarrow.ipc"]) {
+        let ovf_arrows = scratch.path().join("ovf.arrows");
+        let py_s = r#"
+import sys, pyarrow as pa, pyarrow.ipc as ipc
+schema = pa.schema([("x", pa.null())])
+rb = pa.record_batch([pa.nulls(7777777)], schema=schema)
+with ipc.new_stream(sys.argv[1], schema) as w:
+    for _ in range(3):
+        w.write_batch(rb)
+"#;
+        assert!(
+            Command::new("python3").args(["-c", py_s]).arg(&ovf_arrows).status().unwrap().success()
+        );
+        let mut ab = std::fs::read(&ovf_arrows).unwrap();
+        let needle = 7_777_777i64.to_le_bytes();
+        let repl = i64::MAX.to_le_bytes();
+        let mut i = 0;
+        while i + 8 <= ab.len() {
+            if ab[i..i + 8] == needle {
+                ab[i..i + 8].copy_from_slice(&repl);
+                i += 8;
+            } else {
+                i += 1;
+            }
+        }
+        std::fs::write(&ovf_arrows, &ab).unwrap();
+        let ax_ovf = inspect_target(&ovf_arrows, false, true).unwrap();
+        assert_eq!(ax_ovf.tables[0].row_count, Some(u64::MAX));
+        assert!(!ax_ovf.tables[0].row_count_exact);
+        assert_eq!(ax_ovf.tables[0].columns[0].null_count, None);
+    }
+}
+
+#[test]
+fn round_e1_nested_parquet_arrow_sqlite_hazards_and_symlink_cache_bounds() {
+    use zenpeek::hazards::{FormatClassification, classify_file_format};
+
+    let scratch = TestScratchDir::new("round-e1-bounds");
+    let zpeek_bin = env!("CARGO_BIN_EXE_zpeek");
+
+    // 1. 64 nested 256-byte groups above 4,096 leaves: path_dotted <= 256 B & Peak RSS < 12 MiB
+    let deep_pq = scratch.path().join("deep64_4096.parquet");
+    {
+        fn push_zz(out: &mut Vec<u8>, v: i64) {
+            let mut u = ((v << 1) ^ (v >> 63)) as u64;
+            while u >= 0x80 {
+                out.push((u as u8) | 0x80);
+                u >>= 7;
+            }
+            out.push(u as u8);
+        }
+        fn push_uvar(out: &mut Vec<u8>, mut u: u64) {
+            while u >= 0x80 {
+                out.push((u as u8) | 0x80);
+                u >>= 7;
+            }
+            out.push(u as u8);
+        }
+        let mut f = Vec::from(&b"PAR1"[..]);
+        let fstart = f.len();
+        let mut m = Vec::new();
+        m.extend_from_slice(&[0x15, 0x02]); // version=1
+        // field 2: schema list<struct> len = 1 + 64 + 4096 = 4161
+        m.extend_from_slice(&[0x19, 0xfc]);
+        push_uvar(&mut m, 4161);
+        // root group (num_children=1 -> field 5 i32=1 -> zz=2)
+        m.extend_from_slice(&[0x48, 0x04, b'r', b'o', b'o', b't', 0x15, 0x02, 0x00]);
+        let seg256 = vec![b'g'; 256];
+        for lvl in 0..64usize {
+            // 3:repetition_type=0(REQ), 4:name(256B), 5:num_children=(1 or 4096)
+            m.extend_from_slice(&[0x35, 0x00, 0x18]);
+            push_uvar(&mut m, 256);
+            m.extend_from_slice(&seg256);
+            m.push(0x15);
+            push_zz(&mut m, if lvl == 63 { 4096 } else { 1 });
+            m.push(0x00);
+        }
+        for li in 0..4096usize {
+            let lname = format!("leaf_{li}");
+            m.extend_from_slice(&[0x15, 0x04, 0x25, 0x02, 0x18]);
+            push_uvar(&mut m, lname.len() as u64);
+            m.extend_from_slice(lname.as_bytes());
+            m.push(0x00);
+        }
+        m.extend_from_slice(&[0x16, 0x00, 0x19, 0x0c, 0x00]); // num_rows=0, row_groups=[]
+        f.extend_from_slice(&m);
+        let flen = (f.len() - fstart) as u32;
+        f.extend_from_slice(&flen.to_le_bytes());
+        f.extend_from_slice(b"PAR1");
+        fs::write(&deep_pq, f).unwrap();
+    }
+    let cache_dir = scratch.path().join("zp_cache");
+    let bench_out = Command::new(zpeek_bin)
+        .env("ZPEEK_CACHE_DIR", &cache_dir)
+        .env("ZPEEK_NO_AUTO_UPDATE", "1")
+        .args(["--bench", "--json"])
+        .arg(&deep_pq)
+        .output()
+        .unwrap();
+    assert!(bench_out.status.success(), "deep64 bench failed: {:?}", bench_out);
+    let bj = String::from_utf8(bench_out.stdout).unwrap();
+    let rss_s = bj.split("\"peak_rss_mib\":").nth(1).unwrap().split(['}', ',']).next().unwrap();
+    let rss_mib: f64 = rss_s.trim().parse().unwrap();
+    assert!(rss_mib < 12.0, "deep64_4096 Parquet Peak RSS {rss_mib:.2} MiB >= 12.0 MiB ({bj})");
+    let dx = inspect_target(&deep_pq, false, true).unwrap();
+    assert_eq!(dx.tables[0].columns.len(), 4096);
+    assert!(dx.tables[0].columns.iter().all(|c| c.name.len() <= 256));
+    assert!(dx.tables[0].columns[4095].name.ends_with("leaf_4095"));
+
+    // 2. Zstd Arrow IPC with 16 x 4,096-entry utf8 dictionaries: Peak RSS < 12 MiB
+    if has_ref_tool("python3", &["-c", "import pyarrow.ipc"]) {
+        let dict_arrow = scratch.path().join("dict16_zstd.arrow");
+        let py = r#"
+import sys, pyarrow as pa, pyarrow.ipc as ipc
+cols, names = [], []
+for ci in range(16):
+    d = pa.array([f"col{ci}_entry_{i:04d}_" + ("x" * 48) for i in range(4096)], type=pa.string())
+    idx = pa.array([i % 4096 for i in range(128)], type=pa.int32())
+    cols.append(pa.DictionaryArray.from_arrays(idx, d))
+    names.append(f"d{ci}")
+tbl = pa.table(cols, names=names)
+opts = ipc.IpcWriteOptions(compression="zstd")
+with ipc.new_file(sys.argv[1], tbl.schema, options=opts) as w:
+    w.write_table(tbl)
+"#;
+        assert!(
+            Command::new("python3").args(["-c", py]).arg(&dict_arrow).status().unwrap().success()
+        );
+        let ab = Command::new(zpeek_bin)
+            .env("ZPEEK_CACHE_DIR", &cache_dir)
+            .env("ZPEEK_NO_AUTO_UPDATE", "1")
+            .args(["--bench", "--json"])
+            .arg(&dict_arrow)
+            .output()
+            .unwrap();
+        assert!(ab.status.success());
+        let aj = String::from_utf8(ab.stdout).unwrap();
+        let arss: f64 = aj
+            .split("\"peak_rss_mib\":")
+            .nth(1)
+            .unwrap()
+            .split(['}', ','])
+            .next()
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(arss < 12.0, "dict16_zstd.arrow Peak RSS {arss:.2} MiB >= 12.0 MiB ({aj})");
+    }
+
+    // 3. Binary & media format-boundary checks (PE MZ\x50, Universal Mach-O, WASM, ICO, raw NULs)
+    for (fname, head) in [
+        ("tool.exe", &b"MZ\x50\x00\x02\x00,\x00\n\x00,\x00\n"[..]),
+        ("universal_bin", &b"\xca\xfe\xba\xbe\x00\x00\x00\x02,\x00\n\x00,\x00\n"[..]),
+        ("mod.wasm", &b"\x00asm\x01\x00\x00\x00,\x00\n\x00,\x00\n"[..]),
+        ("App.class", &b"\xca\xfe\xba\xbe\x00\x00\x00\x3d,\n,\n"[..]),
+        ("icon.ico", &b"\x00\x00\x01\x00\x01\x00,\n,\n"[..]),
+        ("mystery_blob", &b"HDR\x00a,b\n1\x00,2\n"[..]),
+    ] {
+        let cls = classify_file_format(Path::new(fname), head, head);
+        assert!(
+            matches!(cls, FormatClassification::RefuseUnsupported { .. }),
+            "expected {fname} to be refused as unsupported binary, got {cls:?}"
+        );
+    }
+    // Explicit .csv with NULs still classifies as Csv so EMBEDDED_NUL is surfaced
+    assert!(matches!(
+        classify_file_format(Path::new("dirty.csv"), b"a,b\n1\x00,2\n", b"a,b\n1\x00,2\n"),
+        FormatClassification::Csv { delim: b',' }
+    ));
+
+    // 4. Symlinked XDG_CACHE_HOME/zpeek must NEVER be traversed by cache or --uninstall --purge
+    #[cfg(unix)]
+    {
+        let fake_xdg = scratch.path().join("xdg_cache");
+        let victim = scratch.path().join("victim_dir");
+        fs::create_dir_all(&fake_xdg).unwrap();
+        fs::create_dir_all(victim.join("v1/update-tmp.keep")).unwrap();
+        let victim_file = victim.join("v1/xp-deadbeef00000000.zpidx");
+        fs::write(&victim_file, b"keep-me").unwrap();
+        std::os::unix::fs::symlink(&victim, fake_xdg.join("zpeek")).unwrap();
+
+        let fake_bin_dir = scratch.path().join("fake_bin");
+        fs::create_dir_all(&fake_bin_dir).unwrap();
+        let copied_bin = fake_bin_dir.join("zpeek-keep-test");
+        fs::copy(zpeek_bin, &copied_bin).unwrap();
+
+        let un_out = Command::new(&copied_bin)
+            .env_remove("ZPEEK_CACHE_DIR")
+            .env("XDG_CACHE_HOME", &fake_xdg)
+            .env("HOME", scratch.path())
+            .env("ZPEEK_NO_AUTO_UPDATE", "1")
+            .args(["--uninstall", "--purge", "--json"])
+            .output()
+            .unwrap();
+        assert!(un_out.status.success());
+        assert!(
+            victim_file.exists() && victim.join("v1/update-tmp.keep").exists(),
+            "symlinked XDG_CACHE_HOME/zlog_or_zpeek must never be traversed or purged"
+        );
+    }
+}
+
+#[test]
+fn round_f1_zstd_32m_rss_sparse_rgs_arrows_duckdb_and_format_boundary() {
+    use std::io::Write as _;
+    use zenpeek::hazards::{FormatClassification, classify_file_format};
+
+    let scratch = TestScratchDir::new("round-f1-bounds");
+    let zpeek_bin = env!("CARGO_BIN_EXE_zpeek");
+    let cache_dir = scratch.path().join("zp_cache");
+
+    // 1. 33 MiB CSV compressed with `zstd --ultra -20` (32 MiB window): Peak RSS < 12 MiB
+    if has_ref_tool("zstd", &["--version"]) {
+        let raw_csv = scratch.path().join("raw33m.csv");
+        let ultra_zst = scratch.path().join("ultra32m.csv.zst");
+        {
+            let mut f = fs::File::create(&raw_csv).unwrap();
+            f.write_all(b"a,b\n").unwrap();
+            let blk = "1,2\n".repeat(16_384); // 64 KiB
+            for _ in 0..528 {
+                f.write_all(blk.as_bytes()).unwrap();
+            }
+        }
+        assert!(
+            Command::new("zstd")
+                .args(["-q", "--ultra", "-20", "-f"])
+                .arg(&raw_csv)
+                .arg("-o")
+                .arg(&ultra_zst)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let _ = fs::remove_file(&raw_csv);
+
+        let b_out = Command::new(zpeek_bin)
+            .env("ZPEEK_CACHE_DIR", &cache_dir)
+            .env("ZPEEK_NO_AUTO_UPDATE", "1")
+            .args(["--bench", "--json"])
+            .arg(&ultra_zst)
+            .output()
+            .unwrap();
+        assert!(b_out.status.success(), "ultra32m bench failed: {:?}", b_out);
+        let bj = String::from_utf8(b_out.stdout).unwrap();
+        let rss: f64 = bj
+            .split("\"peak_rss_mib\":")
+            .nth(1)
+            .unwrap()
+            .split(['}', ','])
+            .next()
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(rss < 12.0, "ultra32m.csv.zst Peak RSS {rss:.2} MiB >= 12.0 MiB ({bj})");
+    }
+
+    // 2. 4,096 leaves x 1,000,000 sparse RowGroups in a ~3 MiB Parquet footer (< 500 ms, O(N))
+    let sparse_pq = scratch.path().join("sparse_1m_rgs.parquet");
+    {
+        fn push_uvar(out: &mut Vec<u8>, mut u: u64) {
+            while u >= 0x80 {
+                out.push((u as u8) | 0x80);
+                u >>= 7;
+            }
+            out.push(u as u8);
+        }
+        fn push_zz(out: &mut Vec<u8>, v: i64) {
+            push_uvar(out, ((v << 1) ^ (v >> 63)) as u64);
+        }
+        let mut f = Vec::with_capacity(3_200_000);
+        f.extend_from_slice(b"PAR1");
+        let fstart = f.len();
+        f.extend_from_slice(&[0x15, 0x02, 0x19, 0xfc]);
+        push_uvar(&mut f, 4097);
+        f.extend_from_slice(&[0x48, 0x01, b'r', 0x15]);
+        push_zz(&mut f, 4096);
+        f.push(0x00);
+        for i in 0..4096usize {
+            let nm = format!("c{i}");
+            f.extend_from_slice(&[0x15, 0x04, 0x25, 0x02, 0x18, nm.len() as u8]);
+            f.extend_from_slice(nm.as_bytes());
+            f.push(0x00);
+        }
+        f.push(0x16);
+        push_zz(&mut f, 1_000_000);
+        f.extend_from_slice(&[0x19, 0xfc]);
+        push_uvar(&mut f, 1_000_000);
+        for _ in 0..1_000_000 {
+            f.extend_from_slice(&[0x36, 0x02, 0x00]); // 3:num_rows=1, STOP
+        }
+        f.push(0x00);
+        let flen = (f.len() - fstart) as u32;
+        f.extend_from_slice(&flen.to_le_bytes());
+        f.extend_from_slice(b"PAR1");
+        fs::write(&sparse_pq, f).unwrap();
+    }
+    let t0 = std::time::Instant::now();
+    let spx = inspect_target(&sparse_pq, false, true).unwrap();
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert!(elapsed_ms < 1000, "sparse_1m_rgs took {elapsed_ms} ms (expected < 1000 ms)");
+    assert_eq!(spx.tables[0].row_count, Some(1_000_000));
+    assert_eq!(spx.tables[0].columns[0].null_count, None);
+
+    // 3. Repeated identical Schema message in `.arrows` stream preserves accumulated null_count
+    if has_ref_tool("python3", &["-c", "import pyarrow.ipc"]) {
+        let dup_schema_arrows = scratch.path().join("dup_schema.arrows");
+        let py_a = r#"
+import sys, pyarrow as pa, pyarrow.ipc as ipc
+schema = pa.schema([("x", pa.int64())])
+rb = pa.record_batch([pa.array([1, None, 3, None, 5, None, 7, None, 9, None], type=pa.int64())], schema=schema)
+s1, s2 = pa.BufferOutputStream(), pa.BufferOutputStream()
+with ipc.new_stream(s1, schema) as w:
+    w.write_batch(rb)
+with ipc.new_stream(s2, schema) as w:
+    pass
+b1, b2 = s1.getvalue().to_pybytes(), s2.getvalue().to_pybytes()
+# Strip 8-byte EOS from b1 and append b2 (Schema + EOS)
+with open(sys.argv[1], "wb") as f:
+    f.write(b1[:-8] + b2)
+"#;
+        assert!(
+            Command::new("python3")
+                .args(["-c", py_a])
+                .arg(&dup_schema_arrows)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let dsa = inspect_target(&dup_schema_arrows, false, true).unwrap();
+        assert_eq!(dsa.tables[0].row_count, Some(10));
+        assert_eq!(dsa.tables[0].columns[0].null_count, Some(5));
+    }
+
+    // 4. RTF, OLE2 (.xls as .csv), `ar`, RAR, RPM, and corrupt `.pdf.gz` / `.xlsx.gz` / `.exe.zst` exit 3
+    for (fname, head) in [
+        ("note_rtf", &b"{\\rtf1\\ansi\\deff0 Hello}\n"[..]),
+        ("export.csv", &b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1a,b\n1,2\n"[..]),
+        (
+            "bundle",
+            &b"!<arch>\na.txt/          0           0     0     644     8         `\nx,y\n1,2\n"[..],
+        ),
+        ("arch.bin", &b"Rar!\x1a\x07\x00a,b\n1,2\n"[..]),
+        ("pkg_file", &b"\xed\xab\xee\xdba,b\n1,2\n"[..]),
+    ] {
+        assert!(
+            matches!(
+                classify_file_format(Path::new(fname), head, head),
+                FormatClassification::RefuseUnsupported { .. }
+            ),
+            "expected {fname} to be refused as unsupported"
+        );
+    }
+    for bad_gz in [
+        "paper.pdf.gz",
+        "sheet.xlsx.gz",
+        "app.exe.gz",
+        "archive.tar.gzip",
+        "notes.txt.gz",
+        "README.md.gz",
+    ] {
+        let p = scratch.path().join(bad_gz);
+        fs::write(&p, b"\x1f\x8b\x08\x00").unwrap();
+        let err = inspect_target(&p, false, true).unwrap_err();
+        let code = Command::new(zpeek_bin)
+            .env("ZPEEK_CACHE_DIR", &cache_dir)
+            .env("ZPEEK_NO_AUTO_UPDATE", "1")
+            .arg(&p)
+            .status()
+            .unwrap()
+            .code();
+        assert_eq!(code, Some(3), "expected exit 3 on corrupt {bad_gz}, got {code:?} ({err:?})");
+    }
+
+    // 5. Round G1: Multi-target & error `--json` single-document validity + duplicate `-` + file-symlinked SKILL.md
+    let assert_single_json_obj = |raw: &[u8], ctx: &str| -> String {
+        let s = std::str::from_utf8(raw).unwrap_or_else(|e| panic!("{ctx}: invalid UTF-8: {e}"));
+        let t = s.trim();
+        assert!(
+            t.starts_with('{') && t.ends_with('}'),
+            "{ctx}: expected single JSON object, got: {s:?}"
+        );
+        assert_eq!(
+            s.lines().count(),
+            1,
+            "{ctx}: expected single-line root JSON document, got: {s:?}"
+        );
+        let (mut depth, mut in_str, mut esc) = (0i32, false, false);
+        for (idx, b) in t.bytes().enumerate() {
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+            } else {
+                match b {
+                    b'"' => in_str = true,
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        depth -= 1;
+                        assert!(
+                            depth > 0 || idx + 1 == t.len(),
+                            "{ctx}: multiple concatenated root JSON objects: {s}"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(!in_str && depth == 0, "{ctx}: unbalanced JSON: {s}");
+        s.to_owned()
+    };
+
+    let c1 = scratch.path().join("m1.csv");
+    let c2 = scratch.path().join("m2.csv");
+    fs::write(&c1, b"a,b\n1,2\n").unwrap();
+    fs::write(&c2, b"x,y\n3,4\n").unwrap();
+    let multi_ok = Command::new(zpeek_bin)
+        .env("ZPEEK_CACHE_DIR", &cache_dir)
+        .env("ZPEEK_NO_AUTO_UPDATE", "1")
+        .arg("--json")
+        .arg(&c1)
+        .arg(&c2)
+        .output()
+        .unwrap();
+    assert!(multi_ok.status.success());
+    let multi_s = assert_single_json_obj(&multi_ok.stdout, "multi_ok");
+    assert!(multi_s.contains("\"mode\":\"multi\",\"count\":2,\"results\":["));
+
+    let multi_mix = Command::new(zpeek_bin)
+        .env("ZPEEK_CACHE_DIR", &cache_dir)
+        .env("ZPEEK_NO_AUTO_UPDATE", "1")
+        .arg("--json")
+        .arg(&c1)
+        .arg(scratch.path().join("missing.csv"))
+        .output()
+        .unwrap();
+    assert_eq!(multi_mix.status.code(), Some(1));
+    let mix_s = assert_single_json_obj(&multi_mix.stdout, "multi_mix");
+    assert!(
+        mix_s.contains("\"mode\":\"multi\",\"count\":2")
+            && mix_s.contains("\"error\":\"io_error\"")
+    );
+
+    let miss_s = scratch.path().join("missing.csv").to_str().unwrap().to_owned();
+    let c1_s = c1.to_str().unwrap().to_owned();
+    for err_args in [
+        vec!["--json", miss_s.as_str()],
+        vec!["--json", "-t", "no_such_table", c1_s.as_str()],
+        vec!["diff", "--json", miss_s.as_str(), c1_s.as_str()],
+        vec!["--json", "-", "-"],
+    ] {
+        let eo = Command::new(zpeek_bin)
+            .env("ZPEEK_CACHE_DIR", &cache_dir)
+            .env("ZPEEK_NO_AUTO_UPDATE", "1")
+            .args(&err_args)
+            .output()
+            .unwrap();
+        assert!(!eo.status.success());
+        let es = assert_single_json_obj(&eo.stdout, &format!("{err_args:?}"));
+        assert!(es.contains("\"error\":\""));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let g1_home = scratch.path().join("g1_ag_home");
+        let sk_dir = g1_home.join(".claude/skills/zenpeek");
+        fs::create_dir_all(&sk_dir).unwrap();
+        let nix_sk = scratch.path().join("nix_zp_skill.md");
+        fs::write(&nix_sk, "# ZenPeek\nname: zenpeek\n").unwrap();
+        fs::set_permissions(&nix_sk, fs::Permissions::from_mode(0o444)).unwrap();
+        symlink(&nix_sk, sk_dir.join("SKILL.md")).unwrap();
+        let ag_out = Command::new(zpeek_bin)
+            .env("ZPEEK_AGENT_HOME", &g1_home)
+            .env("ZPEEK_NO_AUTO_UPDATE", "1")
+            .args(["--audit-agents", "--fix"])
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&ag_out.stdout).contains("WIRED"));
+
+        let etc_st = Command::new(zpeek_bin)
+            .env("ZPEEK_CONFIG_DIR", "/etc")
+            .args(["--auto-update", "status"])
+            .output()
+            .unwrap();
+        assert!(etc_st.status.success());
+    }
+
+    // 6. Round H1: O(1) 4 GiB sparse Zstd skippable frame + `zstd --long`/corrupt-magic `.pdf.zst`/`.log.gz` + `--auto-update --json`
+    let skip_zst = scratch.path().join("skip4g.csv.zst");
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = fs::File::create(&skip_zst).unwrap();
+        f.write_all(&[0x50, 0x2a, 0x4d, 0x18, 0xff, 0xff, 0xff, 0xff]).unwrap();
+        f.seek(SeekFrom::Start(8 + 0xffff_ffffu64)).unwrap();
+        // Valid uncompressed ZSTD single-segment frame for "a,b\n1,2\n" (8 bytes)
+        let payload = b"a,b\n1,2\n";
+        let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0x20, payload.len() as u8];
+        let blk_hdr = ((payload.len() as u32) << 3) | 1; // Last_Block=1, Block_Type=0 (Raw_Block)
+        frame.extend_from_slice(&blk_hdr.to_le_bytes()[..3]);
+        frame.extend_from_slice(payload);
+        f.write_all(&frame).unwrap();
+    }
+    let t0 = std::time::Instant::now();
+    let sk_xr = inspect_target(&skip_zst, false, false).unwrap();
+    assert!(
+        t0.elapsed().as_millis() < 250,
+        "4 GiB skippable frame took too long: {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(sk_xr.tables[0].row_count, Some(1));
+
+    for (name, bytes, expect_err) in [
+        ("paper.pdf.zst", &b"\x28\xb5\x2f\xfd\x00\x88"[..], "refused_unsupported_format"),
+        ("notes.txt.zst", &b"\x28\xb5\x2f\xfd\x00\x88"[..], "refused_unsupported_format"),
+        ("paper.pdf.gz", &b"{\"error\":\"denied\"}\n"[..], "refused_unsupported_format"),
+        ("server.log.gz", &b"\x00\x00\x00\x00"[..], "handoff_to_zlog"),
+    ] {
+        let p = scratch.path().join(name);
+        fs::write(&p, bytes).unwrap();
+        let o = Command::new(zpeek_bin)
+            .env("ZPEEK_CACHE_DIR", &cache_dir)
+            .env("ZPEEK_NO_AUTO_UPDATE", "1")
+            .arg("--json")
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(3), "expected exit 3 for {name}");
+        let os = assert_single_json_obj(&o.stdout, name);
+        assert!(os.contains(expect_err), "expected {expect_err} for {name}, got: {os}");
+    }
+
+    let au_cli =
+        Command::new(zpeek_bin).args(["--auto-update", "--json", "--doctor"]).output().unwrap();
+    assert_eq!(au_cli.status.code(), Some(2));
+    let au_s = assert_single_json_obj(&au_cli.stdout, "au_cli");
+    assert!(au_s.contains("\"error\":\"cli_error\""));
+}
+
+#[test]
+fn round_i1_stow_folded_skills_non_tabular_boundary_and_empty_gz_stdin() {
+    use std::{io::Write, process::Stdio};
+    let scratch = TestScratchDir::new("round-i1");
+    let zpeek_bin = env!("CARGO_BIN_EXE_zpeek");
+    let cache_dir = scratch.path().join("cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    // 1. Source, config, markup, INI, Nix, Markdown table, and trailing-semicolon code all refuse (exit 3),
+    //    both directly and when extensionless (`stdin` / `.txt`).
+    for (name, body) in [
+        ("Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"),
+        ("flake.nix", "{\n  description = \"demo\";\n}\n"),
+        ("README.md", "| col1 | col2 |\n| --- | --- |\n| a | b |\n"),
+        ("lib.rs", "pub mod a;\npub mod b;\npub mod c;\n"),
+        ("extless_toml", "[section]\nkey = 1\n"),
+        ("extless_nix", "{ description = \"x\"; }\n"),
+        ("extless_md_tbl.txt", "| h1 | h2 |\n| :--- | ---: |\n| 1 | 2 |\n"),
+        ("extless_code.txt", "int a = 1;\nint b = 2;\nint c = 3;\n"),
+        ("extless_html", "<!DOCTYPE html><html><body>a,b\n1,2\n</body></html>\n"),
+    ] {
+        let p = scratch.path().join(name);
+        fs::write(&p, body).unwrap();
+        let o = Command::new(zpeek_bin)
+            .env("ZPEEK_CACHE_DIR", &cache_dir)
+            .env("ZPEEK_NO_AUTO_UPDATE", "1")
+            .arg("--json")
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(3), "{name} must refuse with exit 3, got: {:?}", o);
+    }
+
+    // Legitimate extensionless JSON array & object still succeed (exit 0)
+    for (name, body) in [
+        ("valid_arr", "[{\"id\":1,\"v\":\"a\"},{\"id\":2,\"v\":\"b\"}]\n"),
+        ("valid_ndjson", "{\"id\":1}\n{\"id\":2}\n"),
+    ] {
+        let p = scratch.path().join(name);
+        fs::write(&p, body).unwrap();
+        let o = Command::new(zpeek_bin)
+            .env("ZPEEK_CACHE_DIR", &cache_dir)
+            .env("ZPEEK_NO_AUTO_UPDATE", "1")
+            .arg("--json")
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{name} must succeed, got: {:?}", o);
+    }
+
+    // 2. Empty `.gz` stream piped via `stdin` (`-`) exits 3 (parity with `empty.gz` on disk & empty raw `stdin`)
+    {
+        use flate2::{Compression, write::GzEncoder};
+        let empty_gz = GzEncoder::new(Vec::new(), Compression::fast()).finish().unwrap();
+        let mut ch = Command::new(zpeek_bin)
+            .env("ZPEEK_CACHE_DIR", &cache_dir)
+            .env("ZPEEK_NO_AUTO_UPDATE", "1")
+            .args(["--json", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        ch.stdin.take().unwrap().write_all(&empty_gz).unwrap();
+        let out = ch.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(3));
+        assert!(String::from_utf8(out.stdout).unwrap().contains("refused_unsupported_format"));
+    }
+
+    // 3. GNU Stow tree-folded `skills/zenpeek -> dotfiles/...` is preserved on `--unwire-agents` & `--uninstall --dry-run`
+    #[cfg(unix)]
+    {
+        let stow_skill = scratch.path().join("stow/claude/zenpeek");
+        fs::create_dir_all(&stow_skill).unwrap();
+        fs::write(stow_skill.join("SKILL.md"), zenpeek::agents::EMBEDDED_SKILL_MD).unwrap();
+
+        let fake_home = scratch.path().join("stow-home");
+        fs::create_dir_all(fake_home.join(".claude/skills")).unwrap();
+        std::os::unix::fs::symlink(&stow_skill, fake_home.join(".claude/skills/zenpeek")).unwrap();
+
+        let uw = Command::new(zpeek_bin)
+            .env("ZPEEK_AGENT_HOME", &fake_home)
+            .env("ZPEEK_NO_AUTO_UPDATE", "1")
+            .args(["--unwire-agents", "--json"])
+            .output()
+            .unwrap();
+        assert!(uw.status.success());
+        assert!(String::from_utf8(uw.stdout).unwrap().contains("\"unwired\":0"));
+        assert!(stow_skill.join("SKILL.md").is_file());
+        assert!(fake_home.join(".claude/skills/zenpeek").is_dir());
+
+        let un_dry = Command::new(zpeek_bin)
+            .env("ZPEEK_AGENT_HOME", &fake_home)
+            .env("ZPEEK_CACHE_DIR", &cache_dir)
+            .env("ZPEEK_NO_AUTO_UPDATE", "1")
+            .args(["--uninstall", "--dry-run", "--json"])
+            .output()
+            .unwrap();
+        assert!(un_dry.status.success());
+        assert!(String::from_utf8(un_dry.stdout).unwrap().contains("\"unwired\":0"));
+    }
+
+    // 4. Round J1 regressions:
+    //    (a) Zstd frame with window > 2.75 MiB (`wd = 0x60` = 4 MiB) and > 2.5 MiB clean CSV/JSONL
+    //        must NOT emit false RAGGED_COLUMNS/UNCLOSED_QUOTE/MALFORMED_JSONL at the 2.5 MiB clamp
+    //        (`--hazards-only` exits 0), must report `window_stream` + `null_count: None`, and `--full`
+    //        scales `row_count` instead of reporting only the 2.5 MiB prefix!
+    {
+        let mut raw_csv = String::with_capacity(4 * 1024 * 1024);
+        raw_csv.push_str("id,user,region,amount\n");
+        for i in 0..110_000u32 {
+            use std::fmt::Write as _;
+            let _ = writeln!(raw_csv, "{i},customer_{i:06},eu-west,{}.50", i % 997);
+        }
+        assert!(raw_csv.len() > 3_500_000);
+        // Valid single-frame Zstd stream with raw uncompressed blocks + `wd = 0x60` (4 MiB > 2.75 MiB):
+        let mut zst = Vec::with_capacity(raw_csv.len() + 256);
+        zst.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x60]);
+        let bytes = raw_csv.as_bytes();
+        let mut off = 0usize;
+        while off < bytes.len() {
+            let chunk_len = (bytes.len() - off).min(128 * 1024);
+            let last = u32::from(off + chunk_len == bytes.len());
+            // Raw_Block (block_type = 0): header = (block_size << 3) | (block_type << 1) | last_block
+            let bh = ((chunk_len as u32) << 3) | last;
+            zst.extend_from_slice(&bh.to_le_bytes()[..3]);
+            zst.extend_from_slice(&bytes[off..off + chunk_len]);
+            off += chunk_len;
+        }
+        let zst_csv = scratch.path().join("clean_4m_win.csv.zst");
+        fs::write(&zst_csv, &zst).unwrap();
+
+        let hz_out = Command::new(zpeek_bin)
+            .env("ZPEEK_CACHE_DIR", &cache_dir)
+            .env("ZPEEK_NO_AUTO_UPDATE", "1")
+            .arg("--hazards-only")
+            .arg(&zst_csv)
+            .output()
+            .unwrap();
+        assert_eq!(
+            hz_out.status.code(),
+            Some(0),
+            "clean >2.5 MiB CSV with 4 MiB Zstd window must exit 0 under --hazards-only: stderr={}",
+            String::from_utf8_lossy(&hz_out.stderr)
+        );
+
+        for extra in [&["--json"][..], &["--full", "--json"][..]] {
+            let jr = Command::new(zpeek_bin)
+                .env("ZPEEK_CACHE_DIR", &cache_dir)
+                .env("ZPEEK_NO_AUTO_UPDATE", "1")
+                .args(extra)
+                .arg(&zst_csv)
+                .output()
+                .unwrap();
+            assert!(jr.status.success());
+            let js = String::from_utf8(jr.stdout).unwrap();
+            assert!(js.contains("\"scan_mode\":\"window_stream\""), "got: {js}");
+            assert!(js.contains("\"row_count_exact\":false"), "got: {js}");
+            assert!(js.contains("\"null_count\":null"), "got: {js}");
+            let rc: u64 = js
+                .split("\"row_count\":")
+                .nth(1)
+                .unwrap()
+                .split([',', '}'])
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(rc > 100_000, "expected scaled row_count ~110k for {extra:?}, got {rc}");
+        }
+    }
+
+    //    (b) `.env`, `.env.local`, `.env.gz`, and multi-sentence prose with commas must exit 3 (`source_or_config` / `unknown_non_tabular`),
+    //        and corrupt nameless `.gz` on `stdin` must exit 3 (matching disk `corrupt.gz`)
+    for (name, body) in [
+        (".env", "DB_HOST=localhost\nDB_PORT=5432\n"),
+        (".env.local", "API_KEY=secret\nMODE=dev\n"),
+        (
+            "notes.txt",
+            "Hello Pedro, here is our status update.\nYesterday, we audited the storage engine.\nTomorrow, we will publish the release.\n",
+        ),
+    ] {
+        let p = scratch.path().join(name);
+        fs::write(&p, body).unwrap();
+        let o = Command::new(zpeek_bin)
+            .env("ZPEEK_NO_AUTO_UPDATE", "1")
+            .args(["--json"])
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(3), "{name} should exit 3");
+    }
+    {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(b"DB_HOST=localhost\nDB_PORT=5432\n").unwrap();
+        let env_gz = scratch.path().join(".env.gz");
+        fs::write(&env_gz, enc.finish().unwrap()).unwrap();
+        let o =
+            Command::new(zpeek_bin).env("ZPEEK_NO_AUTO_UPDATE", "1").arg(&env_gz).output().unwrap();
+        assert_eq!(o.status.code(), Some(3), ".env.gz should exit 3");
+
+        let mut ch = Command::new(zpeek_bin)
+            .env("ZPEEK_NO_AUTO_UPDATE", "1")
+            .args(["--json", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        ch.stdin
+            .take()
+            .unwrap()
+            .write_all(b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xff")
+            .unwrap();
+        assert_eq!(ch.wait_with_output().unwrap().status.code(), Some(3));
+    }
+    #[cfg(unix)]
+    {
+        let sh_home = scratch.path().join("shared-skills-home");
+        fs::create_dir_all(sh_home.join(".cursor")).unwrap();
+        fs::create_dir_all(sh_home.join(".agents/skills")).unwrap();
+        std::os::unix::fs::symlink(sh_home.join(".agents/skills"), sh_home.join(".cursor/skills"))
+            .unwrap();
+        let ao = Command::new(zpeek_bin)
+            .env("ZPEEK_AGENT_HOME", &sh_home)
+            .env("ZPEEK_NO_AUTO_UPDATE", "1")
+            .args(["--audit-agents", "--fix", "--json"])
+            .output()
+            .unwrap();
+        assert!(ao.status.success());
+        let js = String::from_utf8(ao.stdout).unwrap();
+        assert!(
+            !js.contains("\"installed\":true,\"wired\":false"),
+            "all installed agents sharing symlinked skills/ must report wired:true: {js}"
+        );
+    }
+}

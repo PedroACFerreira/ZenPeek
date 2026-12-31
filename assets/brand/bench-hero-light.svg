@@ -3,10 +3,10 @@
   <rect x="0.5" y="0.5" width="759" height="379" rx="10" fill="#F5F4EE" stroke="#D8D5CA"/>
 
   <text x="28" y="32" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="14.5" font-weight="700" fill="#141615">200-shard Parquet lake<tspan dx="10" font-size="12" font-weight="400" fill="#565E66">1M rows, Zstd, cold</tspan></text>
-  <text x="732" y="32" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="12.5" font-weight="700" fill="#1E6B24" text-anchor="end">up to 168x faster than PyArrow</text>
+  <text x="732" y="32" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="12.5" font-weight="700" fill="#1E6B24" text-anchor="end">up to 177x faster than PyArrow</text>
   <text x="28" y="56" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12" font-weight="700" fill="#141615">zpeek</text>
   <rect x="108" y="45" width="4" height="13" rx="2" fill="#1E6B24"/>
-  <text x="120" y="56" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12" font-weight="700" fill="#1E6B24">1.85–5.0 ms (3.1 MiB)</text>
+  <text x="120" y="56" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12" font-weight="700" fill="#1E6B24">1.85 to 5.0 ms (3.1 MiB)</text>
   <text x="28" y="76" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12" font-weight="400" fill="#565E66">DuckDB</text>
   <rect x="108" y="65" width="104.8" height="13" rx="2" fill="#9AA2AD"/>
   <text x="220.8" y="76" font-family="JetBrains Mono, ui-monospace, monospace" font-size="12" font-weight="400" fill="#565E66">74.7 ms (61 MiB)</text>

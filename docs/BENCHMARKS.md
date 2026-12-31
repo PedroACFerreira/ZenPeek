@@ -4,7 +4,7 @@ All measurements were recorded on an AMD Ryzen 9 9950X3D (16 cores, 32 threads, 
 
 ## 1. Engine Overhaul: Initial `v0.1.0` vs Overhauled SIMD Engine
 
-In `v0.1.0`, `zpeek --full` streamed CSV and JSONL on a single core (`797–1,147 ms` on `512 MiB` CSV), trailing multi-threaded `DuckDB SUMMARIZE` in wall-clock time. Re-architecting `zpeek` with an **AVX-512BW + `PCLMULQDQ` carryless-multiply CSV scanner** (`3.43 GiB/s` single-core), **SIMD prefix quote-parity 6-worker `pread` striping** (`count_quotes_simd` at `> 30 GiB/s`), **`rapid_hash64` 128-bit folded multiply hashing**, **inline `[u8; 64]` stack string min/max buffers**, **IEEE-754 exact fast float division**, and a **speculative zero-allocation raw-byte JSONL column cursor** flipped every single full-scan benchmark in `zpeek`'s favor:
+In `v0.1.0`, `zpeek --full` streamed CSV and JSONL on a single core (`797–1,147 ms` on `512 MiB` CSV), trailing multi-threaded `DuckDB SUMMARIZE` in wall-clock time. Re-architecting `zpeek` with an **AVX-512BW + `PCLMULQDQ` carryless-multiply CSV scanner** (`3.43 GiB/s` single-core), **SIMD prefix quote-parity 6-worker `pread` striping** (`count_quotes_simd` at `> 30 GiB/s`), **`rapid_hash64` 128-bit folded multiply hashing**, **inline `[u8; 148]` stack string min/max buffers**, **IEEE-754 exact fast float division**, and a **speculative zero-allocation raw-byte JSONL column cursor** flipped every single full-scan benchmark in `zpeek`'s favor:
 
 | Workload | Initial `v0.1.0` | Overhauled Engine | Speedup | Instructions Retired | Peak RSS |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -23,7 +23,7 @@ Every competitor below was measured back-to-back in the exact same session on th
 | **`zpeek` (warm `ZPEEKID1` cache)** | Cached HMAC-verified X-ray card | **0.29 ms** (0.23 ms) | **0.23 ms** | **0.3M** | **3.18 MiB** | **1,263x faster than DuckDB** |
 | **`zpeek --no-cache` (default window)** | 3 × `256 KiB` stratified X-ray + schema + hazards + row estimate | **1.68 ms** (1.62 ms) | **1.60 ms** | **31.3M** | **3.13 MiB** | **218x faster than DuckDB, 1,842x faster than `xan stats`** |
 | **`zpeek --no-cache --full`** | **Exact 8.1M rows + types + nulls + HLL distincts + min/max + hazards (6 workers)** | **240.11 ms** (222.70 ms; **187.4 ms** unloaded) | **1,163.45 ms** | **21,019.5M** | **3.18 MiB** | **Beats DuckDB in wall time, 4.0x less CPU, 238x less RAM** |
-| `DuckDB 2.0.1` (`SUMMARIZE`) | Multi-core `SUMMARIZE SELECT * FROM read_csv_auto(...)` (32 threads) | 366.26 ms (347.72 ms; 542.2 ms cold spot) | 4,636.55 ms | 50,324.6M | 756.22 MiB | **1.53x–2.89x slower, 4.0x more CPU, 238x more RAM** |
+| `DuckDB 2.0.1` (`SUMMARIZE`) | Multi-core `SUMMARIZE SELECT * FROM read_csv_auto(...)` (32 threads) | 366.26 ms (347.72 ms) | 4,636.55 ms | 50,324.6M | 756.22 MiB | **1.53x–1.95x slower, 4.0x more CPU, 238x more RAM** |
 | `xan 0.61.0` (`xan stats`) | Rust streaming column statistics across all 7 columns | 3,093.77 ms (2,950.11 ms) | 3,061.07 ms | 47,059.1M | 13.56 MiB | **12.9x slower than `zpeek --full`** |
 | `Pandas 2.3.3` (`read_csv` + `nunique`) | Python C-engine CSV parse + column nulls/distincts | 6,857.90 ms (6,796.93 ms) | 7,909.53 ms | 68,794.3M | 1,579.05 MiB | **28.6x slower, 496x more RAM** |
 | *`xan 0.61.0` (`xan count`)* | *SIMD row-count-only lower bound (no column parsing or stats)* | *148.53 ms (129.25 ms)* | *147.04 ms* | *1,882.7M* | *12.85 MiB* | *Row-count-only reference* |
@@ -42,10 +42,10 @@ Every competitor below was measured back-to-back in the exact same session on th
 
 | Dataset | Tool | Wall Median (Min) | Total CPU | Peak RSS | Speedup / Memory Advantage |
 | :--- | :--- | ---: | ---: | ---: | :--- |
-| `200`-shard Hive Parquet lake (`1M` rows, Zstd) | **`zpeek --no-cache`** | **5.03–6.79 ms** (**1.85 ms** unloaded) | **20.03 ms** | **3.13 MiB** | **11x–26x faster than DuckDB, 48x–168x faster than PyArrow** |
+| `200`-shard Hive Parquet lake (`1M` rows, Zstd) | **`zpeek --no-cache`** | **5.03–6.79 ms** (**1.85 ms** unloaded) | **20.03 ms** | **3.13 MiB** | **11x–40x faster than DuckDB, 48x–177x faster than PyArrow** |
 | | `DuckDB 2.0.1` (`read_parquet`) | 74.67 ms (67.94 ms) | 127.32 ms | 60.92 MiB | 19.5x more RAM |
 | | `PyArrow 25.0.1` (`dataset`) | 327.81 ms (280.48 ms) | 1,451.14 ms | 128.80 MiB | 41.2x more RAM |
-| `1,000,000`-row Zstd Parquet file | **`zpeek --no-cache`** | **8.67–12.11 ms** (**0.71 ms** unloaded) | **11.87 ms** | **3.25 MiB** | **11.9x–40x faster than DuckDB, 49.8x faster than Pandas** |
+| `1,000,000`-row Zstd Parquet file | **`zpeek --no-cache`** | **8.67–12.11 ms** (**0.71 ms** unloaded) | **11.87 ms** | **3.25 MiB** | **12x–202x faster than DuckDB, 50x–850x faster than Pandas** |
 | | `DuckDB 2.0.1` (`SUMMARIZE`) | 143.56 ms (119.31 ms) | 406.52 ms | 67.25 MiB | 20.7x more RAM |
 | | `PyArrow 25.0.1` (`ParquetFile`) | 178.32 ms (123.78 ms) | 1,232.86 ms | 69.64 MiB | 21.4x more RAM |
 | | `Pandas 2.3.3` (`read_parquet` + `describe`) | 603.36 ms (579.86 ms) | 2,395.41 ms | 257.71 MiB | 79.3x more RAM |

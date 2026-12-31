@@ -4,6 +4,7 @@
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ByteHazards {
     pub lf_count: u64,
+    pub cr_count: u64,
     pub crlf_count: u64,
     pub nul_count: u64,
     pub first_nul_off: Option<u64>,
@@ -14,6 +15,7 @@ pub struct ByteHazards {
 impl ByteHazards {
     pub fn merge(&mut self, other: &Self) {
         self.lf_count += other.lf_count;
+        self.cr_count += other.cr_count;
         self.crlf_count += other.crlf_count;
         self.nul_count += other.nul_count;
         if let Some(o) = other.first_nul_off {
@@ -27,6 +29,10 @@ impl ByteHazards {
 
     pub fn has_mixed_crlf(&self) -> bool {
         self.crlf_count > 0 && self.lf_count > self.crlf_count
+    }
+
+    pub fn has_cr_only(&self) -> bool {
+        self.cr_count > 0 && self.lf_count == 0
     }
 }
 
@@ -44,7 +50,7 @@ pub fn simd_tier_name() -> &'static str {
             };
         }
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         return "neon";
     }
@@ -161,7 +167,7 @@ fn scan_dispatched(buf: &[u8], base_offset: u64) -> ByteHazards {
             return unsafe { scan_avx2(buf, base_offset) };
         }
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         return unsafe { scan_neon(buf, base_offset) };
     }
@@ -181,6 +187,8 @@ fn scan_scalar_tail(
         if b == b'\n' {
             h.lf_count += 1;
             h.crlf_count += u64::from(prev_cr);
+        } else if b == b'\r' {
+            h.cr_count += 1;
         } else if b == 0 {
             h.nul_count += 1;
             if h.first_nul_off.is_none() {
@@ -213,6 +221,7 @@ fn accum_x86_hazards(
     h: &mut ByteHazards,
 ) {
     h.lf_count += lf_m.count_ones() as u64;
+    h.cr_count += cr_m.count_ones() as u64;
     h.crlf_count += (lf_m & ((cr_m << 1) | *prev_cr_bit)).count_ones() as u64;
     *prev_cr_bit = cr_m >> shift_last;
     if nul_m != 0 {
@@ -226,13 +235,14 @@ fn accum_x86_hazards(
 unsafe fn scan_avx2(buf: &[u8], base_offset: u64) -> ByteHazards {
     use core::arch::x86_64::*;
     let mut h = ByteHazards::default();
-    let (mut non_ascii, mut prev_cr, mut off) = (0i32, 0u64, 0usize);
+    let (mut prev_cr, mut off) = (0u64, 0usize);
+    let mut v_or = _mm256_setzero_si256();
     let (v_lf, v_cr, v_z) =
         (_mm256_set1_epi8(b'\n' as i8), _mm256_set1_epi8(b'\r' as i8), _mm256_setzero_si256());
     while off + 32 <= buf.len() {
         let v = unsafe { _mm256_loadu_si256(buf.as_ptr().add(off) as *const __m256i) };
+        v_or = _mm256_or_si256(v_or, v);
         let mm = |t| _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, t)) as u32 as u64;
-        non_ascii |= _mm256_movemask_epi8(v);
         accum_x86_hazards(
             mm(v_lf),
             mm(v_cr),
@@ -244,7 +254,8 @@ unsafe fn scan_avx2(buf: &[u8], base_offset: u64) -> ByteHazards {
         );
         off += 32;
     }
-    scan_scalar_tail(&buf[off..], base_offset + off as u64, prev_cr != 0, non_ascii != 0, &mut h);
+    let non_ascii = _mm256_movemask_epi8(v_or) != 0;
+    scan_scalar_tail(&buf[off..], base_offset + off as u64, prev_cr != 0, non_ascii, &mut h);
     h
 }
 
@@ -274,27 +285,29 @@ unsafe fn scan_avx512(buf: &[u8], base_offset: u64) -> ByteHazards {
     h
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[inline(always)]
 unsafe fn neon_nibble_mask16(eq: core::arch::aarch64::uint8x16_t) -> u64 {
     use core::arch::aarch64::*;
     unsafe { vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(eq)))) }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 unsafe fn scan_neon(buf: &[u8], base_offset: u64) -> ByteHazards {
     use core::arch::aarch64::*;
     let mut h = ByteHazards::default();
-    let (mut has_non_ascii, mut prev_cr_nib, mut off) = (false, 0u64, 0usize);
+    let (mut prev_cr_nib, mut off) = (0u64, 0usize);
+    let mut v_or = unsafe { vdupq_n_u8(0) };
     let (v_lf, v_cr, v_zero, v_hi) =
         unsafe { (vdupq_n_u8(b'\n'), vdupq_n_u8(b'\r'), vdupq_n_u8(0), vdupq_n_u8(0x80)) };
     while off + 16 <= buf.len() {
         let v = unsafe { vld1q_u8(buf.as_ptr().add(off)) };
-        has_non_ascii |= unsafe { vmaxvq_u8(vandq_u8(v, v_hi)) } != 0;
+        v_or = unsafe { vorrq_u8(v_or, v) };
         let lf_m = unsafe { neon_nibble_mask16(vceqq_u8(v, v_lf)) };
         let cr_m = unsafe { neon_nibble_mask16(vceqq_u8(v, v_cr)) };
         let nul_m = unsafe { neon_nibble_mask16(vceqq_u8(v, v_zero)) };
         h.lf_count += (lf_m.count_ones() >> 2) as u64;
+        h.cr_count += (cr_m.count_ones() >> 2) as u64;
         h.crlf_count += ((lf_m & ((cr_m << 4) | prev_cr_nib)).count_ones() >> 2) as u64;
         prev_cr_nib = cr_m >> 60;
         if nul_m != 0 {
@@ -306,6 +319,7 @@ unsafe fn scan_neon(buf: &[u8], base_offset: u64) -> ByteHazards {
         }
         off += 16;
     }
+    let has_non_ascii = unsafe { vmaxvq_u8(vandq_u8(v_or, v_hi)) } != 0;
     scan_scalar_tail(
         &buf[off..],
         base_offset + off as u64,
@@ -335,6 +349,7 @@ struct CsvScanState<'a> {
     row_start: usize,
     delims: &'a mut Vec<usize>,
     total_delims: usize,
+    quote_count: u64,
 }
 
 /// Fast SIMD/PCLMULQDQ/NEON CSV row & unquoted delimiter scanner over `buf`.
@@ -356,17 +371,19 @@ where
     F: FnMut(&[u8], &[usize], usize, bool),
 {
     let mut delims = Vec::with_capacity(64);
-    scan_csv_records_reuse(buf, delim, initial_in_quotes, &mut delims, on_row)
+    let (consumed, in_q, _) =
+        scan_csv_records_reuse_q(buf, delim, initial_in_quotes, &mut delims, on_row);
+    (consumed, in_q)
 }
 
-/// Zero-allocation reusable delimiter-buffer CSV scanner propagating `row_has_quotes`.
-pub fn scan_csv_records_reuse<F>(
+/// Reusable CSV scanner returning `(consumed_bytes, ending_in_quotes, total_quote_bytes_in_buf)`.
+pub fn scan_csv_records_reuse_q<F>(
     buf: &[u8],
     delim: u8,
     initial_in_quotes: bool,
     delims: &mut Vec<usize>,
     mut on_row: F,
-) -> (usize, bool)
+) -> (usize, bool, u64)
 where
     F: FnMut(&[u8], &[usize], usize, bool),
 {
@@ -378,6 +395,7 @@ where
         row_start: 0,
         delims,
         total_delims: 0,
+        quote_count: 0,
     };
 
     #[cfg(target_arch = "x86_64")]
@@ -385,11 +403,14 @@ where
         if std::is_x86_feature_detected!("avx512bw") && std::is_x86_feature_detected!("pclmulqdq") {
             unsafe { scan_csv_avx512_loop(buf, delim, &mut st, &mut on_row) };
         } else if std::is_x86_feature_detected!("avx2") {
-            let has_pclmul = std::is_x86_feature_detected!("pclmulqdq");
-            unsafe { scan_csv_avx2_loop(buf, delim, has_pclmul, &mut st, &mut on_row) };
+            if std::is_x86_feature_detected!("pclmulqdq") {
+                unsafe { scan_csv_avx2_pclmul_loop(buf, delim, &mut st, &mut on_row) };
+            } else {
+                unsafe { scan_csv_avx2_swar_loop(buf, delim, &mut st, &mut on_row) };
+            }
         }
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     unsafe {
         scan_csv_neon_loop(buf, delim, &mut st, &mut on_row);
     }
@@ -400,6 +421,7 @@ where
         if b == b'"' {
             in_q = !in_q;
             st.row_has_quotes = true;
+            st.quote_count += 1;
         } else if !in_q {
             if b == delim {
                 st.total_delims += 1;
@@ -419,10 +441,10 @@ where
         }
         st.off += 1;
     }
-    (st.row_start, in_q)
+    (st.row_start, in_q, st.quote_count)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_endian = "little")))]
 #[inline(always)]
 fn consume_csv_mask64<F>(
     buf: &[u8],
@@ -435,6 +457,9 @@ fn consume_csv_mask64<F>(
 ) where
     F: FnMut(&[u8], &[usize], usize, bool),
 {
+    if q64 != 0 {
+        st.quote_count += q64.count_ones() as u64;
+    }
     st.in_quotes_mask = ((quoted_bits as i64) >> 63) as u64;
     let unquoted_lf = lf64 & !quoted_bits;
     let mut events = (d64 & !quoted_bits) | unquoted_lf;
@@ -480,7 +505,7 @@ pub fn count_quotes_simd(buf: &[u8]) -> u64 {
             return unsafe { count_quotes_avx2(buf) };
         }
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         return unsafe { count_quotes_neon(buf) };
     }
@@ -518,7 +543,7 @@ unsafe fn count_quotes_avx2(buf: &[u8]) -> u64 {
     n + buf[off..].iter().filter(|&&b| b == b'"').count() as u64
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 unsafe fn count_quotes_neon(buf: &[u8]) -> u64 {
     use core::arch::aarch64::*;
     let v_q = unsafe { vdupq_n_u8(b'"') };
@@ -575,44 +600,43 @@ where
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn scan_csv_avx2_loop<F>(
-    buf: &[u8],
-    delim: u8,
-    has_pclmul: bool,
-    st: &mut CsvScanState<'_>,
-    on_row: &mut F,
-) where
-    F: FnMut(&[u8], &[usize], usize, bool),
-{
-    use core::arch::x86_64::*;
-    let (v_q, v_d, v_lf) = (
-        _mm256_set1_epi8(b'"' as i8),
-        _mm256_set1_epi8(delim as i8),
-        _mm256_set1_epi8(b'\n' as i8),
-    );
-    while st.off + 64 <= buf.len() {
-        let p = unsafe { buf.as_ptr().add(st.off) };
-        let v0 = unsafe { _mm256_loadu_si256(p as *const __m256i) };
-        let v1 = unsafe { _mm256_loadu_si256(p.add(32) as *const __m256i) };
-        let pair = |vt| {
-            (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, vt)) as u32 as u64)
-                | ((_mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, vt)) as u32 as u64) << 32)
-        };
-        let (q64, d64, lf64) = (pair(v_q), pair(v_d), pair(v_lf));
-        let quoted = if q64 == 0 {
-            st.in_quotes_mask
-        } else if has_pclmul {
-            unsafe { clmul_prefix_xor(q64) ^ st.in_quotes_mask }
-        } else {
-            prefix_xor_swar(q64) ^ st.in_quotes_mask
-        };
-        consume_csv_mask64(buf, q64, d64, lf64, quoted, st, on_row);
-        st.off += 64;
-    }
+macro_rules! def_avx2_csv_loop {
+    ($fn_name:ident, $feat:literal, |$q:ident| $pxor:expr) => {
+        #[target_feature(enable = $feat)]
+        unsafe fn $fn_name<F>(buf: &[u8], delim: u8, st: &mut CsvScanState<'_>, on_row: &mut F)
+        where
+            F: FnMut(&[u8], &[usize], usize, bool),
+        {
+            use core::arch::x86_64::*;
+            let (v_q, v_d, v_lf) = (
+                _mm256_set1_epi8(b'"' as i8),
+                _mm256_set1_epi8(delim as i8),
+                _mm256_set1_epi8(b'\n' as i8),
+            );
+            while st.off + 64 <= buf.len() {
+                let p = unsafe { buf.as_ptr().add(st.off) };
+                let v0 = unsafe { _mm256_loadu_si256(p as *const __m256i) };
+                let v1 = unsafe { _mm256_loadu_si256(p.add(32) as *const __m256i) };
+                let pair = |vt| {
+                    (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, vt)) as u32 as u64)
+                        | ((_mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, vt)) as u32 as u64) << 32)
+                };
+                let ($q, d64, lf64) = (pair(v_q), pair(v_d), pair(v_lf));
+                let quoted = if $q == 0 { st.in_quotes_mask } else { ($pxor) ^ st.in_quotes_mask };
+                consume_csv_mask64(buf, $q, d64, lf64, quoted, st, on_row);
+                st.off += 64;
+            }
+        }
+    };
 }
+#[cfg(target_arch = "x86_64")]
+def_avx2_csv_loop!(scan_csv_avx2_pclmul_loop, "avx2,pclmulqdq", |q64| unsafe {
+    clmul_prefix_xor(q64)
+});
+#[cfg(target_arch = "x86_64")]
+def_avx2_csv_loop!(scan_csv_avx2_swar_loop, "avx2", |q64| prefix_xor_swar(q64));
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 unsafe fn scan_csv_neon_loop<F>(buf: &[u8], delim: u8, st: &mut CsvScanState<'_>, on_row: &mut F)
 where
     F: FnMut(&[u8], &[usize], usize, bool),

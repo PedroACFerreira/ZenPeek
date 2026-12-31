@@ -26,9 +26,9 @@ The crate is one library (`zenpeek`) and one binary (`zpeek`). Direct dependenci
 ## 1. Request flow
 
 1. Open the target read-only and record its device, inode, size, and timestamps. A directory goes straight to the Parquet shard rollup.
-2. Read the first 4 KiB and last 32 bytes, then classify the file.
+2. Read the first 4 KiB and last 4 KiB, then classify the file.
 3. If it is out of scope, stop with exit code `3`.
-4. Except for SQLite, look for an authenticated cache entry that matches the file.
+4. Except for SQLite and DuckDB, look for an authenticated cache entry that matches the file.
 5. Run the format's parser.
 6. If the file did not change while it was being read, save the result.
 7. Render the card.
@@ -61,9 +61,9 @@ Binary formats need a real path because their metadata is found by seeking. Pipe
 
 ### Parquet
 
-- Read a 64 KiB tail probe, check `PAR1`, and find the footer length. Footers that do not fit are read into a bounded buffer, up to 4 MiB.
+- Read a 64 KiB tail probe, check `PAR1`, and find the footer length. Footers that do not fit are read into a bounded buffer, up to 6 MiB (`FOOTER_TOO_LARGE` beyond that).
 - Parse the Thrift Compact `FileMetaData` in place and fold row-group statistics into per-column totals. The footer is never expanded into a full object tree.
-- Decode up to three sample rows from the first row group, for at most 16 columns, reading at most 256 KiB per column. Supported page data: `PLAIN`, `RLE_DICTIONARY`, and `DELTA_BINARY_PACKED`, with Snappy, Zstd, Gzip, or LZ4_RAW.
+- Decode sample rows (3 by default, up to 64 with `--sample`) from the first non-empty row group for up to 16 columns. Supported page encodings: `PLAIN`, `RLE` booleans (`DataPageV1` and `DataPageV2`), `RLE_DICTIONARY` / `PLAIN_DICTIONARY`, `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, and `BYTE_STREAM_SPLIT` (direct zero-page-allocation file reads when uncompressed), across `UNCOMPRESSED`, `SNAPPY`, `GZIP`, `ZSTD` (thread-local decoder reuse, `<= 32 MiB` window cap), `LZ4`, and `LZ4_RAW`.
 - For a folder, collect up to 4,096 shards across at most 6 nested partition levels, skipping symlinks and hidden folders. Up to four workers read footers and merge statistics. Shards whose columns differ from the first shard raise `SCHEMA_DRIFT` (first five shown per run).
 - When footers are large, shards are read one at a time so that the shared buffer, not the thread count, sets peak memory.
 
@@ -72,37 +72,39 @@ Broad folders such as `/` or the home directory are refused unless `ZPEEK_ALLOW_
 ### SQLite
 
 - Parse the 100-byte header, then walk `sqlite_schema` and each table's B-tree pages directly.
-- If a `-wal` file exists, verify its frame checksums and overlay the committed pages in memory. Up to 32,768 frames are considered; beyond that `WAL_TRUNCATED` is reported.
+- If a `-wal` file exists, verify its frame checksums and overlay the committed pages in memory (refreshing page 1's header and respecting `commit_db_size` page truncations; `HOT_ROLLBACK_JOURNAL` is raised when an active `-journal` exists). Up to 32,768 frames are considered; beyond that `WAL_TRUNCATED` is reported.
 - Take no `fcntl` locks and never open or create `-shm`. The database, `-wal`, and `-shm` files are byte-for-byte unchanged by an inspection.
-- Row counts are exact when a table fits in 512 visited pages and estimated otherwise. `--full` raises the limit to 32,768 pages.
+- Row counts are exact when a table fits within its 512-page limit (and the database-wide 4,096-page budget) and estimated or omitted otherwise. `--full` raises those limits to 32,768 pages per table and 65,536 pages across the database.
 
 Because no lock is taken, a checkpoint that runs during the read can produce a mixed view. Treat the result as a look at the database, not a transactional snapshot.
 
 ### Arrow IPC and Feather
 
-- Files: read the footer FlatBuffer (up to 4 MiB, 2,048 fields) and record-batch headers.
-- Streams (`.arrows`): walk message headers.
-- Samples come from uncompressed batches. Nested types are reported as `arrow_any`.
+- Files: read the footer FlatBuffer (up to 6 MiB, 2,048 fields, 65,536 batches) and record-batch headers.
+- Streams (`.arrows`): walk message headers sequentially without full-body scans.
+- Samples are decoded from both uncompressed and `LZ4_FRAME` / `ZSTD` compressed batches, including `Utf8View` / `BinaryView` (`variadicBufferCounts`), `DictionaryBatch` (`isDelta` appendages and stream replacements), `Decimal32` / `64` / `128` / `256`, `Duration`, `Float16`, and big-endian buffers. Nested types (`list<…>`, `struct`, `map`, `union`) report structural types without cell previews.
 
 ### DuckDB
 
-`zpeek` reads the header and storage version itself. If a `duckdb` executable is on `PATH`, it runs one read-only query against `information_schema` for tables, columns, and estimated row counts. Without it, only file-level details are shown.
+`zpeek` reads the header and storage version itself (raising `WAL_UNCHECKPOINTED` when a live `.duckdb.wal` sidecar is present). If a `duckdb` executable is on `PATH`, it runs one read-only catalog query against `duckdb_tables()` and `duckdb_columns()` for tables, columns, and estimated row counts. Without it, file-level details are shown alongside `DUCKDB_CLI_UNAVAILABLE`.
 
 ### CSV, TSV, PSV
 
-- Files up to 768 KiB, and any file with `--full`, are streamed completely.
-- Larger files are sampled in three 256 KiB windows (start, middle, end), and the row count is estimated.
+- Files up to 768 KiB, and any file with `--full`, are streamed completely (up to 6 parallel SIMD workers on uncompressed files, falling back to single-stream 2 MiB framing on ultra-wide rows).
+- Larger uncompressed UTF-8 files are sampled in three 256 KiB windows (start, middle, end), and the row count is estimated; uncompressed files requiring sequential transcoding (UTF-16LE/BE or CR-only line endings) above 768 KiB sample the first 1 MiB.
 - Quoted fields are resolved 64 bytes at a time. A carry-less multiply (`PCLMULQDQ`) turns the quote bitmask into an "inside quotes" mask, so delimiters and newlines inside quotes are ignored without a branch per byte.
 - `--full` adds HyperLogLog distinct estimates (1,024 registers) for up to 256 columns.
-- Compressed files are decoded as a stream. Without `--full`, decoding stops after 16 MiB of output.
+- Compressed files (`.gz`, `.zst` including concatenated and single-segment frames up to a `32 MiB` window) and UTF-16LE/BE streams are decoded on the fly. Without `--full`, compressed sampling stops after `16 MiB` of decompressed output (`2.5 MiB` on ZSTD frames whose window exceeds `2.75 MiB` so Peak RSS stays `< 12 MiB`).
 
 SIMD level is chosen at run time from CPU features: AVX-512 or AVX2 with `PCLMULQDQ` on x86_64, NEON on aarch64, and a scalar path everywhere else. `zpeek --doctor` prints the one in use.
 
 ### JSONL
 
-Uses the same three-window approach. Fields are tracked up to 256 keys, and lines over 512 KiB are read as a prefix. A field that mixes value types raises `SCHEMA_DRIFT`.
+Uses the same three-window approach (1 MiB prefix cap above 768 KiB on UTF-16, CR-only, top-level JSON array, or multiline JSON inputs, and parallel `--full` worker stripes). Fields are tracked up to 256 keys, and lines over 512 KiB are read as a prefix. A field that mixes value types raises `SCHEMA_DRIFT`; top-level arrays or scalars raise `NON_TABULAR_JSON`, and `NaN` / `Infinity` tokens raise `NONFINITE_NUMBER`.
 
 ## 4. Hazard codes
+
+All 28 shipped hazard codes (mirrored in `HAZARD_CODES` in `src/cache.rs`; severities are `"error"` or `"warn"`):
 
 | Code | Severity | Found in | Meaning |
 | :--- | :--- | :--- | :--- |
@@ -110,37 +112,48 @@ Uses the same three-window approach. Fields are tracked up to 256 keys, and line
 | `RAGGED_COLUMNS` | error | CSV | Row width differs from the header |
 | `UNCLOSED_QUOTE` | error | CSV | A quoted field never closes |
 | `TYPE_DRIFT_SENTINEL` | warn | CSV | Text such as `N/A` inside a numeric column |
-| `BOM_PREFIX` | warn | CSV, JSONL | UTF-8 byte order mark before the first field |
+| `LEADING_ZERO_ID` | warn | CSV | Unquoted numeric values with leading zeros (e.g. ZIP codes like `05806`) |
+| `BOM_PREFIX` | warn | CSV, JSONL | UTF-8 or UTF-16 byte order mark at offset 0 |
 | `MIXED_CRLF` | warn | CSV, JSONL | Windows and Unix line endings in one file |
-| `EMBEDDED_NUL` | error in text files, warn elsewhere | CSV, JSONL, SQLite, Parquet | NUL bytes that break C strings and Postgres `COPY` |
-| `INVALID_UTF8` | error in text files, warn in SQLite | CSV, JSONL, SQLite | Bytes that are not valid UTF-8 |
-| `LONE_SURROGATE` | error | JSONL | Unpaired UTF-16 escape |
-| `MALFORMED_JSONL` | warn | JSONL | Lines that are not JSON objects |
-| `WIDE_CELL_TRAP` | warn | CSV, JSONL, SQLite, Parquet | Very large cell values |
-| `WIDE_SCHEMA` | warn | CSV, Arrow, SQLite | Column limit reached |
-| `TRUNCATED_TRAILER` | varies | Most formats | File ends early or its footer is missing |
-| `TRUNCATED_SHARDS` | warn | Parquet folders | Shard or depth limit reached |
-| `TRUNCATED_SCHEMA`, `WAL_TRUNCATED` | warn | SQLite | Object or WAL frame limit reached |
-| `ENCRYPTED_PARQUET` | error | Parquet | Encrypted footer |
-| `CORRUPT_HEADER`, `CORRUPT_FOOTER`, `CORRUPT_BTREE` | error | Binary formats | Structure does not parse |
+| `CR_ONLY_LINE_ENDINGS` | warn | CSV, JSONL | Legacy `\r`-only line endings |
+| `EMBEDDED_NUL` | error in text, warn elsewhere | CSV, JSONL, SQLite, Parquet | NUL bytes that break C strings and Postgres `COPY` |
+| `INVALID_UTF8` | error in text, warn in SQLite | CSV, JSONL, SQLite | Invalid UTF-8 bytes or unpaired UTF-16 code units |
+| `LONE_SURROGATE` | error | JSONL | Unpaired `\uD800`–`\uDFFF` UTF-16 JSON escape |
+| `MALFORMED_JSONL` | warn | JSONL | Truncated or syntactically invalid JSON lines |
+| `NON_TABULAR_JSON` | warn | JSON / JSONL | Top-level JSON array or scalar instead of newline-delimited objects |
+| `NONFINITE_NUMBER` | warn | CSV, JSONL | `NaN`, `Infinity`, `-Infinity`, or float-overflow numeric values |
+| `WIDE_CELL_TRAP` | warn | CSV, JSONL, SQLite, Parquet | Cell values exceeding safe buffer sizes |
+| `WIDE_SCHEMA` | warn | CSV, JSONL, Parquet, Arrow, SQLite, DuckDB | Column count reaches engine cap |
+| `TRUNCATED_TRAILER` | error / warn | Most formats | File or compressed stream ends early or misses its trailer |
+| `TRUNCATED_SHARDS` | warn | Parquet folders | Shard count (4,096) or partition depth (6) cap reached |
+| `TRUNCATED_SCHEMA` | warn | SQLite | Table or `sqlite_schema` object cap reached |
+| `WAL_TRUNCATED` | warn | SQLite | `-wal` exceeds 32,768 frames or ends mid-frame |
+| `WAL_UNCHECKPOINTED` | warn | DuckDB | Live `.duckdb.wal` sidecar present alongside database |
+| `HOT_ROLLBACK_JOURNAL` | warn | SQLite | Active `-journal` rollback file present alongside database |
+| `DUCKDB_CLI_UNAVAILABLE` | warn | DuckDB | `duckdb` CLI not on `PATH`; header-only X-ray returned |
+| `ENCRYPTED_PARQUET` | error | Parquet | Parquet Modular Encryption (`PARE`) footer |
+| `FOOTER_TOO_LARGE` | error | Parquet, Arrow IPC | Footer exceeds 6 MiB safety bound |
+| `CORRUPT_HEADER` | error | Binary formats | File header or magic structure fails validation |
+| `CORRUPT_FOOTER` | error | Parquet, Arrow IPC | Footer Thrift / FlatBuffer structure fails validation |
+| `CORRUPT_BTREE` | error | SQLite | B-tree page cycle, out-of-bounds cell pointer, or corrupt payload |
 
-Not detected in 0.1.0: numeric-looking IDs with leading zeros, and integers above `2^53` that JavaScript cannot represent exactly.
+Not detected in 0.1.0: integers above `2^53` that JavaScript cannot represent exactly.
 
 ## 5. Result cache
 
 Entries live in `${XDG_CACHE_HOME:-~/.cache}/zpeek/v1` (`%LOCALAPPDATA%\zpeek\v1` on Windows).
 
-- An entry matches only if device, inode, size, modification time, change time, and hashes of the first and last 4 KiB all agree. Quick and `--full` results are stored separately.
-- Entries (`ZPEEKID2`) carry a 64-bit keyed tag: a SipHash-2-4 tag over a keyed 64-bit digest of the entry. The 128-bit key (`zpeek.key`) comes from the operating system's random source.
+- An entry matches only if device, inode (or 128-bit ReFS file ID on Windows), size, modification time, change time, format tag, `--full` flag, binary version, and hashes of the first and last 4 KiB all agree.
+- Entries (`ZPEEKID1` v5) carry a direct 64-bit keyed `SipHash-2-4` MAC over the serialized entry bytes. The 128-bit key (`zpeek.key`) comes from the operating system's CSPRNG.
 - The key is published by atomic rename while holding a file lock, so concurrent readers never see a partial key or an extra hard link.
 - Directories are `0700` and files `0600`. Files are opened with `O_NOFOLLOW` and must belong to the current user with a single link.
-- Any mismatch is treated as a miss, never as an error.
+- Any mismatch is treated as a miss, never as an error. SQLite databases, DuckDB databases, Parquet shard directories, piped `stdin`, `--no-cache`, and custom `--sample` counts (`!= 3`) always bypass the file cache.
 - The cache stays under 256 MiB by default (`ZPEEK_CACHE_MAX_MB`), removing the oldest entries first.
 - `/tmp` and other shared temporary locations are refused.
 
 ## 6. Many agents at once
 
-Worker count is the smallest of the CPU count, the engine's own cap (four for Parquet folders), and the container CPU quota from cgroup v1 or v2. On Linux it falls to two when the load average passes 1.25 times the CPU count, and to one past 2 times. `ZPEEK_THREADS=N` sets the count and `ZPEEK_SWARM=1` forces one worker.
+Worker count is the smallest of the CPU count, the engine's own cap (four for Parquet folders, six for `--full` CSV/JSONL), and the container CPU quota from cgroup v1 or v2. Across Linux (`/proc/loadavg`) and macOS, FreeBSD, NetBSD, OpenBSD, DragonFly, Solaris, and Illumos (`getloadavg`), worker threads scale down to at most two past `max(2.0, 0.20 * cores)` 1-minute load average and to one past `max(4.0, 0.50 * cores)`. `ZPEEK_THREADS=N` sets the count and `ZPEEK_SWARM=1` forces one worker.
 
 Temporary file names include a random per-process value, so containers that all run as PID 1 cannot collide in a shared cache.
 

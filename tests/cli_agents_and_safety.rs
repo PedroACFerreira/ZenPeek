@@ -80,7 +80,9 @@ fn blocks_umbrella_paths_and_tmp_and_dos_devices_and_defaults_telemetry_off() {
         assert!(!is_dos_reserved_name(Path::new(ok)), "expected safe stem: {ok}");
     }
 
-    assert!(!telemetry_enabled());
+    if std::env::var_os("ZPEEK_TELEMETRY").is_none() {
+        assert!(!telemetry_enabled());
+    }
 
     let opts = parse_args(["--llm", "--full", "--sample=5", "events.parquet"]).unwrap();
     assert!(opts.llm);
@@ -393,9 +395,26 @@ with tarfile.open(sys.argv[1], "w:gz") as tf:
     assert!(String::from_utf8_lossy(&out.stdout).contains("unreadable or unrecognized config"));
 
     fs::remove_file(dot_zpeek.join("config")).unwrap();
-    let outside_cfg = scratch.path().join("outside-cfg");
-    fs::write(&outside_cfg, "auto_update = on\n").unwrap();
-    std::os::unix::fs::symlink(&outside_cfg, dot_zpeek.join("config")).unwrap();
+    let dotfile_cfg = scratch.path().join("dotfile-cfg");
+    fs::write(&dotfile_cfg, "auto_update = on\n").unwrap();
+    std::os::unix::fs::symlink(&dotfile_cfg, dot_zpeek.join("config")).unwrap();
+    let out = Command::new(&real_installed_bin)
+        .args(["--auto-update", "status"])
+        .env("HOME", &fake_home2)
+        .env_remove("ZPEEK_CONFIG_DIR")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("ZPEEK_OFFLINE")
+        .env_remove("ZPEEK_NO_AUTO_UPDATE")
+        .env_remove("ZPEEK_AUTO_UPDATE")
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("enabled in config"));
+
+    // World-writable symlinked config file fails closed!
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dotfile_cfg, fs::Permissions::from_mode(0o666)).unwrap();
+    }
     let out = Command::new(&real_installed_bin)
         .args(["--auto-update", "status"])
         .env("HOME", &fake_home2)
@@ -434,5 +453,102 @@ with tarfile.open(sys.argv[1], "w:gz") as tf:
     assert_eq!(
         zenpeek::sys::modified_within(&future_f, std::time::Duration::from_secs(86400)),
         Some(false)
+    );
+
+    // 9. Lossless non-UTF-8 OsString path, telemetry `.1` rotation + percentiles, missing `--table`, & pure ASCII `--llm`
+    use std::os::unix::ffi::OsStrExt;
+    let non_utf8_name = std::ffi::OsStr::from_bytes(b"dataset_\xff_raw.csv");
+    let non_utf8_path = scratch.path().join(non_utf8_name);
+    fs::write(&non_utf8_path, b"id,note\n1,caf\xc3\xa9\n2,ok\n").unwrap();
+
+    let parsed_os = zenpeek::cli::parse_args_os([
+        std::ffi::OsString::from("--llm"),
+        non_utf8_path.as_os_str().to_os_string(),
+    ])
+    .unwrap();
+    assert!(
+        matches!(parsed_os.cmd, CommandKind::Xray { ref targets } if targets[0] == non_utf8_path)
+    );
+
+    let tcache = scratch.path().join("telem-rot-cache");
+    fs::create_dir_all(&tcache).unwrap();
+    fs::write(
+        tcache.join("telemetry.jsonl.1"),
+        b"{\"ts\":1,\"format\":\"parquet\",\"bytes\":1024,\"cols\":4,\"hazards\":1,\"us\":400,\"cache\":\"hit\"}\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&tcache, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(tcache.join("telemetry.jsonl.1"), fs::Permissions::from_mode(0o600))
+            .unwrap();
+    }
+
+    let llm_out = Command::new(zpeek_exe)
+        .arg("--llm")
+        .arg(&non_utf8_path)
+        .env("ZPEEK_CACHE_DIR", &tcache)
+        .env("ZPEEK_TELEMETRY", "1")
+        .env("ZPEEK_NO_AUTO_UPDATE", "1")
+        .output()
+        .unwrap();
+    assert!(llm_out.status.success());
+    assert!(
+        llm_out.stdout.iter().all(u8::is_ascii),
+        "--llm output must be pure 7-bit ASCII: {}",
+        String::from_utf8_lossy(&llm_out.stdout)
+    );
+
+    let miss_tbl = Command::new(zpeek_exe)
+        .args(["--table", "no_such_table"])
+        .arg(&non_utf8_path)
+        .env("ZPEEK_CACHE_DIR", &tcache)
+        .env("ZPEEK_NO_AUTO_UPDATE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(miss_tbl.status.code(), Some(1));
+
+    let stats_out = Command::new(zpeek_exe)
+        .args(["--stats", "--json"])
+        .env("ZPEEK_CACHE_DIR", &tcache)
+        .env("ZPEEK_TELEMETRY", "1")
+        .env("ZPEEK_NO_AUTO_UPDATE", "1")
+        .output()
+        .unwrap();
+    assert!(stats_out.status.success());
+    let sj = String::from_utf8_lossy(&stats_out.stdout);
+    assert!(sj.contains("\"runs\":2"), "expected rotated .1 + active runs=2, got: {sj}");
+    assert!(sj.contains("\"p50_ms\":"), "expected latency percentiles in stats JSON: {sj}");
+
+    // Relative/volatile ZPEEK_AGENT_HOME must fail closed (never fall back to HOME),
+    // and empty HOME must fall back to USERPROFILE.
+    let fake_home = scratch.path().join("fake_home");
+    fs::create_dir_all(fake_home.join(".claude")).unwrap();
+    let fail_closed = Command::new(zpeek_exe)
+        .args(["--audit-agents", "--fix", "--json"])
+        .env("HOME", &fake_home)
+        .env("ZPEEK_AGENT_HOME", "./relative_agent_home")
+        .env("ZPEEK_NO_AUTO_UPDATE", "1")
+        .output()
+        .unwrap();
+    assert!(fail_closed.status.success());
+    assert!(
+        !fake_home.join(".claude/skills/zenpeek/SKILL.md").exists(),
+        "invalid ZPEEK_AGENT_HOME must fail closed instead of mutating HOME"
+    );
+
+    let up_fallback = Command::new(zpeek_exe)
+        .args(["--audit-agents", "--json"])
+        .env("HOME", "")
+        .env("USERPROFILE", &fake_home)
+        .env_remove("ZPEEK_AGENT_HOME")
+        .env("ZPEEK_NO_AUTO_UPDATE", "1")
+        .output()
+        .unwrap();
+    assert!(up_fallback.status.success());
+    let up_json = String::from_utf8_lossy(&up_fallback.stdout);
+    assert!(
+        up_json.contains("Claude Code"),
+        "empty HOME should fall back to USERPROFILE: {up_json}"
     );
 }

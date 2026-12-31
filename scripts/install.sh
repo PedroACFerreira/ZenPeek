@@ -49,6 +49,24 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+case "$(uname -s 2>/dev/null || true)" in
+  MINGW*|MSYS*|CYGWIN*)
+    die "Windows shell detected ($(uname -s)); run scripts/install.ps1 in PowerShell instead (powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/install.ps1)"
+    ;;
+esac
+
+AWK="awk"
+if [[ -x /usr/xpg4/bin/awk ]]; then AWK="/usr/xpg4/bin/awk"
+elif command -v nawk >/dev/null 2>&1; then AWK="nawk"
+elif command -v gawk >/dev/null 2>&1; then AWK="gawk"
+fi
+TR="tr"
+[[ -x /usr/xpg4/bin/tr ]] && TR="/usr/xpg4/bin/tr"
+TAR_BIN="tar"
+if command -v gtar >/dev/null 2>&1; then TAR_BIN="gtar"
+elif command -v bsdtar >/dev/null 2>&1; then TAR_BIN="bsdtar"
+fi
+
 [[ -n "${HOME:-}" && "$HOME" == /* && "$HOME" != "/" ]] || die "HOME must be set to your home folder"
 [[ -n "$PREFIX" ]] || PREFIX="$HOME/.local/bin"
 
@@ -95,7 +113,7 @@ fi
 DEST="$PREFIX/zpeek"
 
 is_zpeek_binary() {
-  [[ -f "$1" ]] && (LC_ALL=C tr '\000' '\n' < "$1" 2>/dev/null || true) | LC_ALL=C awk 'index($0, "zero-scan X-ray for Parquet") { f=1; exit } END { exit !f }'
+  [[ -f "$1" ]] && (LC_ALL=C "$TR" -c '\040-\176' '\n' < "$1" 2>/dev/null || true) | LC_ALL=C "$AWK" 'index($0, "zero-scan X-ray for Parquet") { f=1; exit } END { if (f) exit 0; exit 1 }'
 }
 
 if [[ "$DO_UNINSTALL" -eq 1 ]]; then
@@ -189,21 +207,21 @@ WORK="$(mktemp -d "$SCRATCH/zpeek-install.XXXXXX")"
 download() {
   if command -v curl >/dev/null 2>&1; then
     curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 15 --max-time 180 -o "$2" -- "$1" 2>/dev/null
-  elif command -v wget >/dev/null 2>&1; then
-    if (wget --help 2>&1 || true) | LC_ALL=C awk 'index($0, "--https-only") { f=1 } END { exit !f }'; then
-      wget -q --https-only -T 30 -O "$2" -- "$1" 2>/dev/null
-    else
-      wget -q -T 30 -O "$2" -- "$1" 2>/dev/null
-    fi
-  else
-    return 1
+    return $?
   fi
+  if command -v wget >/dev/null 2>&1 \
+    && (wget --help 2>&1 || true) | LC_ALL=C "$AWK" 'index($0, "--https-only") { f=1 } END { if (f) exit 0; exit 1 }'; then
+    wget -q --https-only -T 30 -O "$2" -- "$1" 2>/dev/null
+    return $?
+  fi
+  return 1
 }
 
 sha256_of() {
-  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{ print tolower($1) }'
-  elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | awk '{ print tolower($1) }'
-  elif command -v openssl >/dev/null 2>&1; then openssl dgst -sha256 "$1" | awk '{ print tolower($NF) }'
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | "$AWK" '{ print tolower($1); exit }'
+  elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | "$AWK" '{ print tolower($1); exit }'
+  elif command -v sha256 >/dev/null 2>&1; then sha256 -q "$1" | "$AWK" '{ print tolower($1); exit }'
+  elif command -v openssl >/dev/null 2>&1; then openssl dgst -sha256 "$1" | "$AWK" '{ print tolower($NF); exit }'
   else return 1
   fi
 }
@@ -216,27 +234,27 @@ fetch_release() {
   [[ -n "$TARGETS" ]] || return 1
   download "$RELEASE_URL/SHA256SUMS" "$WORK/SHA256SUMS" || return 1
   for target in $TARGETS; do
-    name="$(awk -v t="-$target.tar.gz" '
+    name="$(LC_ALL=C "$AWK" -v t="-$target.tar.gz" '
       { f = $2; sub(/\r$/, "", f); sub(/^\*/, "", f) }
       f ~ /^zenpeek-[0-9A-Za-z_.+-]+$/ && substr(f, length(f) - length(t) + 1) == t { print f; exit }
     ' "$WORK/SHA256SUMS")"
     [[ -n "$name" ]] || continue
     echo "Downloading $name ..."
     download "$RELEASE_URL/$name" "$WORK/$name" || continue
-    want="$(awk -v n="$name" '{ f = $2; sub(/\r$/, "", f); sub(/^\*/, "", f) } f == n { print tolower($1); exit }' "$WORK/SHA256SUMS")"
-    got="$(sha256_of "$WORK/$name")" || die "need sha256sum, shasum, or openssl to verify the download"
+    want="$(LC_ALL=C "$AWK" -v n="$name" '{ f = $2; sub(/\r$/, "", f); sub(/^\*/, "", f) } f == n { print tolower($1); exit }' "$WORK/SHA256SUMS")"
+    got="$(sha256_of "$WORK/$name")" || die "need sha256sum, shasum, sha256, or openssl to verify the download"
     [[ ${#want} -eq 64 && "$got" == "$want" ]] || die "checksum mismatch for $name, nothing was installed"
     echo "Checksum verified."
-    LC_ALL=C TAR_OPTIONS= tar -tvzf "$WORK/$name" | LC_ALL=C awk 'NF && !/^[-d]/{bad=1;exit} END{exit bad}' \
+    LC_ALL=C TAR_OPTIONS= "$TAR_BIN" -tvzf "$WORK/$name" | LC_ALL=C "$AWK" 'NF && !/^[-d]/{bad=1;exit} END{exit (bad ? 1 : 0)}' \
       || die "$name contains links or special files"
-    entries="$(LC_ALL=C TAR_OPTIONS= tar -tzf "$WORK/$name")" || die "$name is not a valid archive"
+    entries="$(LC_ALL=C TAR_OPTIONS= "$TAR_BIN" -tzf "$WORK/$name")" || die "$name is not a valid archive"
     [[ -n "$entries" ]] || die "$name is empty"
-    printf '%s\n' "$entries" | LC_ALL=C awk '/^[\/\\ ]|:|(^|[\/\\])[ \t]*\.\.[ \t]*([\/\\]|$)/{bad=1;exit} END{exit bad}' \
+    printf '%s\n' "$entries" | LC_ALL=C "$AWK" '/^[\/\\ ]|:|(^|[\/\\])[ \t]*\.\.[ \t]*([\/\\]|$)/{bad=1;exit} END{exit (bad ? 1 : 0)}' \
       || die "$name contains an unsafe path"
     out="$WORK/$target"
     mkdir "$out"
-    LC_ALL=C TAR_OPTIONS= tar --no-same-owner --no-same-permissions -xzf "$WORK/$name" -C "$out" 2>/dev/null \
-      || LC_ALL=C TAR_OPTIONS= tar -o -xzf "$WORK/$name" -C "$out" \
+    LC_ALL=C TAR_OPTIONS= "$TAR_BIN" --no-same-owner --no-same-permissions -xzf "$WORK/$name" -C "$out" 2>/dev/null \
+      || LC_ALL=C TAR_OPTIONS= "$TAR_BIN" -o -xzf "$WORK/$name" -C "$out" \
       || die "could not unpack $name"
     BIN="$out/${name%.tar.gz}/zpeek"
     if [[ -f "$BIN" && ! -L "$BIN" ]] && chmod 0755 "$BIN" && ZPEEK_NO_AUTO_UPDATE=1 "$BIN" --version >/dev/null 2>&1; then
@@ -262,8 +280,8 @@ build_from_source() {
   fi
   echo "Building zpeek from source ..."
   (cd "$src" && TMPDIR="$WORK" CARGO_TARGET_DIR="$WORK/target" cargo build --locked --release --bin zpeek)
-  BIN="$(find "$WORK/target" -type f -name zpeek -path '*/release/zpeek' | head -n 1)"
-  [[ -n "$BIN" ]] || die "the build did not produce a zpeek binary"
+  BIN="$WORK/target/release/zpeek"
+  [[ -f "$BIN" && ! -L "$BIN" ]] || die "the build did not produce a zpeek binary"
 }
 
 if [[ "$USE_BESIDE" -eq 1 ]]; then

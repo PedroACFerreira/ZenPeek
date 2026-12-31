@@ -32,16 +32,22 @@ impl SchemaDelta {
 pub fn diff_datasets(left: &DatasetXray, right: &DatasetXray) -> DatasetDiffReport {
     let (mut deltas, mut unchanged_columns) = (Vec::new(), 0usize);
     let sum_rows =
-        |x: &DatasetXray| x.tables.iter().filter_map(|t| t.row_count).reduce(|a, b| a + b);
+        |x: &DatasetXray| x.tables.iter().filter_map(|t| t.row_count).reduce(u64::saturating_add);
 
     if left.tables.len() == 1 && right.tables.len() == 1 {
-        diff_column_sets(
-            "",
-            &left.tables[0].columns,
-            &right.tables[0].columns,
-            &mut unchanged_columns,
-            &mut deltas,
-        );
+        let (lt, rt) = (&left.tables[0], &right.tables[0]);
+        let is_db = matches!(left.format.as_str(), "sqlite" | "duckdb")
+            || matches!(right.format.as_str(), "sqlite" | "duckdb");
+        if is_db && !lt.name.eq_ignore_ascii_case(&rt.name) {
+            deltas.push(SchemaDelta::new(
+                "renamed_table",
+                &rt.name,
+                format!("`{}` -> `{}`", lt.name, rt.name),
+            ));
+        }
+        let pfx =
+            if is_db && !rt.name.is_empty() { format!("{}.", rt.name) } else { String::new() };
+        diff_column_sets(&pfx, &lt.columns, &rt.columns, &mut unchanged_columns, &mut deltas);
     } else {
         let lmap: HashMap<&str, &[ColumnXray]> =
             left.tables.iter().map(|t| (t.name.as_str(), t.columns.as_slice())).collect();
@@ -58,19 +64,13 @@ pub fn diff_datasets(left: &DatasetXray, right: &DatasetXray) -> DatasetDiffRepo
                 );
             } else {
                 let r = t.row_count.map_or_else(|| "?".into(), |n| n.to_string());
-                deltas.push(SchemaDelta::new(
-                    "added_table",
-                    &t.name,
-                    format!("new table ({} columns, {r} rows)", t.columns.len()),
-                ));
+                let det = format!("new table ({} columns, {r} rows)", t.columns.len());
+                deltas.push(SchemaDelta::new("added_table", &t.name, det));
             }
         }
         for t in left.tables.iter().filter(|t| !rmap.contains_key(t.name.as_str())) {
-            deltas.push(SchemaDelta::new(
-                "removed_table",
-                &t.name,
-                format!("table removed (had {} columns)", t.columns.len()),
-            ));
+            let det = format!("table removed (had {} columns)", t.columns.len());
+            deltas.push(SchemaDelta::new("removed_table", &t.name, det));
         }
     }
 
@@ -112,21 +112,15 @@ fn diff_column_sets(
             let mut changed = false;
             if !lc.data_type.eq_ignore_ascii_case(&rc.data_type) {
                 changed = true;
-                deltas.push(SchemaDelta::new(
-                    "type_changed",
-                    &target,
-                    format!("`{}` -> `{}`", lc.data_type, rc.data_type),
-                ));
+                let det = format!("`{}` -> `{}`", lc.data_type, rc.data_type);
+                deltas.push(SchemaDelta::new("type_changed", &target, det));
             }
             if let (Some(lp), Some(rp)) = (lc.null_pct, rc.null_pct)
                 && rp - lp >= 5.0
             {
                 changed = true;
-                deltas.push(SchemaDelta::new(
-                    "null_spike",
-                    target,
-                    format!("null rate {lp:.1}% -> {rp:.1}% (+{:.1}pp)", rp - lp),
-                ));
+                let det = format!("null rate {lp:.1}% -> {rp:.1}% (+{:.1}pp)", rp - lp);
+                deltas.push(SchemaDelta::new("null_spike", target, det));
             }
             *unchanged += usize::from(!changed);
         } else {

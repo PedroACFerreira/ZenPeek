@@ -22,7 +22,7 @@ cargo test --locked --release
 ```
 
 - **Parser changes** need a differential test against a reference tool, and a corrupt-input case if new offsets or lengths are read.
-- **New hazard codes** need a test that triggers them, a test that a clean file does not, and a row in `docs/ARCHITECTURE.md`. Add the code to `static_hazard_code` in `src/cache.rs` too, or cached results will lose its name.
+- **New hazard codes** need a test that triggers them, a test that a clean file does not, and a row in `docs/ARCHITECTURE.md`. Add the code to `HAZARD_CODES` in `src/cache.rs` too, or cached results will lose its name.
 - **Performance changes** need before and after numbers from the same machine and file. See `docs/BENCHMARKS.md`.
 
 ## Reporting a wrong answer

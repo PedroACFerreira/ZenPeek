@@ -108,4 +108,20 @@ con.close()
         !scratch.path().join("live_wal.sqlite-shm").exists(),
         "zpeek must NEVER create a .sqlite-shm file"
     );
+
+    // 3. WITHOUT ROWID sample decoding + active hot rollback `-journal` detection
+    let kv = xr.tables.iter().find(|t| t.name == "kv_meta").expect("kv_meta WITHOUT ROWID");
+    assert_eq!(kv.row_count, Some(1));
+    assert_eq!(kv.sample_rows, vec![vec!["schema_ver".to_string(), "v4".to_string()]]);
+
+    let jrnl_db = scratch.path().join("rollback.sqlite");
+    std::fs::copy(&db_path, &jrnl_db).unwrap();
+    std::fs::write(
+        scratch.path().join("rollback.sqlite-journal"),
+        [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7],
+    )
+    .unwrap();
+    let jxr = inspect_target(&jrnl_db, false, false).unwrap();
+    assert!(jxr.hazards.iter().any(|h| h.code == "HOT_ROLLBACK_JOURNAL"));
+    assert!(jxr.tables.iter().filter(|t| t.kind == "table").all(|t| !t.row_count_exact));
 }

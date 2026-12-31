@@ -1,4 +1,4 @@
-//! Authenticated `ZPEEKIDX1` `< 0.5 ms` dataset fingerprint cache (`~/.cache/zpeek/v1`).
+//! Authenticated `ZPEEKID1` `< 0.5 ms` dataset fingerprint cache (`~/.cache/zpeek/v1`).
 //! Keyed by `(dev, ino, size, mtime_ns, ctime_ns, head_4k_hash, tail_4k_hash, full_flag)`
 //! and authenticated with per-user `0600` `SipHash-2-4` key (`zpeek.key`).
 
@@ -9,74 +9,81 @@ use std::{
 };
 
 use crate::{
-    auth::{cache_secret_for_dir, fast_hash64, keyed_fast_hash64, siphash24_keyed},
+    auth::{cache_secret_for_dir, rapid_hash64, siphash24_keyed},
     hazards::DataHazard,
     sketch::{ColumnXray, DatasetXray, TableXray},
     sys::{
         FileStamp, atomic_write_private, cache_root_dir, create_private_dir_all, le_u16, le_u32,
-        le_u64, open_private_ro, pread_full,
+        le_u64, open_private_ro,
     },
 };
 
 const MAGIC: &[u8; 8] = b"ZPEEKID1";
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 const DEFAULT_MAX_CACHE_MB: u64 = 256;
 const MAX_CACHE_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const HEADER_LEN: usize = 72;
 const MIN_CACHE_FILE_BYTES: u64 = (HEADER_LEN + 8) as u64;
 
 const HAZARD_CODES: &str = "
-    EMBEDDED_NUL INVALID_UTF8 LONE_SURROGATE BOM_PREFIX MIXED_CRLF RAGGED_COLUMNS
-    UNCLOSED_QUOTE TYPE_DRIFT_SENTINEL TRUNCATED_TRAILER WIDE_CELL_TRAP WIDE_SCHEMA
-    ENCRYPTED_PARQUET TRUNCATED_SHARDS SCHEMA_DRIFT CORRUPT_FOOTER CORRUPT_HEADER
-    CORRUPT_BTREE MALFORMED_JSONL WAL_TRUNCATED TRUNCATED_SCHEMA";
+    EMBEDDED_NUL INVALID_UTF8 LONE_SURROGATE BOM_PREFIX MIXED_CRLF CR_ONLY_LINE_ENDINGS
+    RAGGED_COLUMNS UNCLOSED_QUOTE TYPE_DRIFT_SENTINEL TRUNCATED_TRAILER WIDE_CELL_TRAP
+    WIDE_SCHEMA ENCRYPTED_PARQUET TRUNCATED_SHARDS SCHEMA_DRIFT CORRUPT_FOOTER
+    FOOTER_TOO_LARGE CORRUPT_HEADER CORRUPT_BTREE MALFORMED_JSONL NON_TABULAR_JSON
+    NONFINITE_NUMBER LEADING_ZERO_ID WAL_TRUNCATED WAL_UNCHECKPOINTED
+    HOT_ROLLBACK_JOURNAL TRUNCATED_SCHEMA DUCKDB_CLI_UNAVAILABLE";
 
-fn cache_entry_path(canon: &Path, full_scan: bool) -> Option<(PathBuf, PathBuf)> {
+fn cache_entry_path(canon: &Path, full_scan: bool, format_tag: u8) -> Option<(PathBuf, PathBuf)> {
     let root = cache_root_dir()?;
+    let ver_h = rapid_hash64(env!("CARGO_PKG_VERSION").as_bytes());
     let h = crate::auth::mix64(
-        fast_hash64(canon.as_os_str().as_encoded_bytes())
+        rapid_hash64(canon.as_os_str().as_encoded_bytes())
+            ^ ver_h
+            ^ u64::from(format_tag).wrapping_mul(0x517c_c1b7_2722_0a95)
             ^ (if full_scan { 0x9e37_79b9_7f4a_7c15 } else { 0 }),
     );
     Some((root.clone(), root.join(format!("xp-{h:016x}.zpidx"))))
 }
 
-fn head_tail_hashes(file: &fs::File, size: u64) -> Option<(u64, u64)> {
-    let hlen = (size.min(4096)) as usize;
-    let mut buf = [0u8; 4096];
-    let gh = pread_full(file, &mut buf[..hlen], 0).ok()?;
-    let hh = fast_hash64(&buf[..gh]);
-    if size <= 4096 {
-        return Some((hh, hh));
+fn head_tail_hashes(size: u64, head: &[u8], tail: &[u8]) -> Option<(u64, u64)> {
+    let want = (size.min(4096)) as usize;
+    if head.len() < want || tail.len() < want {
+        return None;
     }
-    let gt = pread_full(file, &mut buf, size - 4096).ok()?;
-    Some((hh, fast_hash64(&buf[..gt])))
+    let hh = rapid_hash64(&head[..want]);
+    let th = if size <= 4096 { hh } else { rapid_hash64(&tail[tail.len() - want..]) };
+    Some((hh, th))
 }
 
 pub fn load_cached_xray(
+    display_path: &Path,
     canon: &Path,
-    file: &fs::File,
     stamp: &FileStamp,
+    (head, tail): (&[u8], &[u8]),
     full_scan: bool,
+    format_tag: u8,
 ) -> Option<DatasetXray> {
     if stamp.size == 0 {
         return None;
     }
-    let (root, cpath) = cache_entry_path(canon, full_scan)?;
+    let (root, cpath) = cache_entry_path(canon, full_scan, format_tag)?;
     let secret = cache_secret_for_dir(&root)?;
     let (cf, meta) = open_private_ro(&cpath)?;
     if !(MIN_CACHE_FILE_BYTES..=MAX_CACHE_FILE_BYTES).contains(&meta.len()) {
         return None;
     }
-    let mut raw = Vec::with_capacity(meta.len() as usize);
+    let mut raw = Vec::with_capacity(usize::try_from(meta.len()).ok()?);
     cf.take(MAX_CACHE_FILE_BYTES + 1).read_to_end(&mut raw).ok()?;
+    let flags_want = u32::from(full_scan) | (u32::from(format_tag) << 8);
     if !(MIN_CACHE_FILE_BYTES..=MAX_CACHE_FILE_BYTES).contains(&(raw.len() as u64))
         || &raw[0..8] != MAGIC
         || le_u32(&raw, 8) != VERSION
+        || le_u32(&raw, 12) != flags_want
     {
         return None;
     }
     let body = &raw[..raw.len() - 8];
-    let expected_mac = siphash24_keyed(&secret, &keyed_fast_hash64(&secret, body).to_le_bytes());
+    let expected_mac = siphash24_keyed(&secret, body);
     if le_u64(&raw, raw.len() - 8) != expected_mac
         || le_u64(body, 16) != stamp.dev
         || le_u64(body, 24) != stamp.ino
@@ -86,42 +93,45 @@ pub fn load_cached_xray(
     {
         return None;
     }
-    let (hh, th) = head_tail_hashes(file, stamp.size)?;
+    let (hh, th) = head_tail_hashes(stamp.size, head, tail)?;
     if le_u64(body, 56) != hh || le_u64(body, 64) != th {
         return None;
     }
-    deserialize_xray(&body[HEADER_LEN..])
+    let mut xr = deserialize_xray(&body[HEADER_LEN..])?;
+    xr.source_label = display_path.display().to_string();
+    Some(xr)
 }
 
 pub fn save_cached_xray(
     canon: &Path,
-    file: &fs::File,
     stamp: &FileStamp,
+    (head, tail): (&[u8], &[u8]),
     full_scan: bool,
+    format_tag: u8,
     xray: &DatasetXray,
 ) -> Option<()> {
     if stamp.size == 0 {
         return None;
     }
-    let (root, cpath) = cache_entry_path(canon, full_scan)?;
+    let (root, cpath) = cache_entry_path(canon, full_scan, format_tag)?;
     create_private_dir_all(&root).ok()?;
     let secret = cache_secret_for_dir(&root)?;
-    let (hh, th) = head_tail_hashes(file, stamp.size)?;
+    let (hh, th) = head_tail_hashes(stamp.size, head, tail)?;
 
+    let flags = u32::from(full_scan) | (u32::from(format_tag) << 8);
     let mut buf = Vec::with_capacity(4096);
     buf.extend_from_slice(MAGIC);
     buf.extend_from_slice(&VERSION.to_le_bytes());
-    buf.extend_from_slice(&u32::from(full_scan).to_le_bytes());
+    buf.extend_from_slice(&flags.to_le_bytes());
     for v in [stamp.dev, stamp.ino, stamp.size, stamp.mtime_ns, stamp.ctime_ns, hh, th] {
         buf.extend_from_slice(&v.to_le_bytes());
     }
     debug_assert_eq!(buf.len(), HEADER_LEN);
 
-    serialize_xray(xray, &mut buf);
-    if (buf.len() + 8) as u64 > MAX_CACHE_FILE_BYTES {
+    if !serialize_xray(xray, &mut buf) || (buf.len() + 8) as u64 > MAX_CACHE_FILE_BYTES {
         return None;
     }
-    let mac = siphash24_keyed(&secret, &keyed_fast_hash64(&secret, &buf).to_le_bytes());
+    let mac = siphash24_keyed(&secret, &buf);
     buf.extend_from_slice(&mac.to_le_bytes());
 
     atomic_write_private(&cpath, "zpidx", &buf).ok()?;
@@ -132,6 +142,9 @@ pub fn save_cached_xray(
 }
 
 fn enforce_budget(root: &Path) {
+    if !crate::sys::is_owned_real_dir(root) {
+        return;
+    }
     let max_mb = std::env::var_os("ZPEEK_CACHE_MAX_MB")
         .and_then(|s| s.to_str()?.parse::<u64>().ok())
         .unwrap_or(DEFAULT_MAX_CACHE_MB);
@@ -141,7 +154,8 @@ fn enforce_budget(root: &Path) {
     for ent in rd.flatten() {
         let p = ent.path();
         if p.extension().and_then(|e| e.to_str()) == Some("zpidx")
-            && let Ok(m) = ent.metadata()
+            && let Ok(m) = fs::symlink_metadata(&p)
+            && !crate::sys::is_symlink_or_reparse(&m)
             && m.is_file()
         {
             total += m.len();
@@ -210,7 +224,7 @@ impl<'a> Dec<'a> {
         Some(le_u64(self.take(8)?, 0))
     }
     fn str(&mut self) -> Option<String> {
-        let n = self.u32()? as usize;
+        let n = usize::try_from(self.u32()?).ok()?;
         Some(core::str::from_utf8(self.take(n)?).ok()?.to_string())
     }
     fn opt_str(&mut self) -> Option<Option<String>> {
@@ -225,7 +239,11 @@ impl<'a> Dec<'a> {
         cap: usize,
         mut f: impl FnMut(&mut Self) -> Option<T>,
     ) -> Option<Vec<T>> {
-        let mut out = Vec::with_capacity(n.min(cap));
+        let rem = self.b.len().saturating_sub(self.cur);
+        if n > rem {
+            return None;
+        }
+        let mut out = Vec::with_capacity(n.min(cap).min(rem));
         for _ in 0..n {
             out.push(f(self)?);
         }
@@ -233,7 +251,8 @@ impl<'a> Dec<'a> {
     }
 }
 
-fn serialize_xray(x: &DatasetXray, b: &mut Vec<u8>) {
+fn serialize_xray(x: &DatasetXray, b: &mut Vec<u8>) -> bool {
+    const CAP: usize = MAX_CACHE_FILE_BYTES as usize;
     w_str(b, &x.source_label);
     w_str(b, &x.format);
     b.extend_from_slice(&x.file_bytes.to_le_bytes());
@@ -251,9 +270,15 @@ fn serialize_xray(x: &DatasetXray, b: &mut Vec<u8>) {
         w_str(b, h.severity);
         w_str(b, &h.location);
         w_str(b, &h.message);
+        if b.len() > CAP {
+            return false;
+        }
     }
     b.extend_from_slice(&(x.tables.len() as u16).to_le_bytes());
     for t in &x.tables {
+        if b.len() > CAP {
+            return false;
+        }
         w_str(b, &t.name);
         w_str(b, &t.kind);
         w_opt_u64(b, t.row_count);
@@ -265,6 +290,9 @@ fn serialize_xray(x: &DatasetXray, b: &mut Vec<u8>) {
         }
         b.extend_from_slice(&(t.columns.len() as u32).to_le_bytes());
         for c in &t.columns {
+            if b.len() > CAP {
+                return false;
+            }
             w_str(b, &c.name);
             w_str(b, &c.data_type);
             w_opt_str(b, c.physical_type.as_deref());
@@ -283,19 +311,24 @@ fn serialize_xray(x: &DatasetXray, b: &mut Vec<u8>) {
             b.extend_from_slice(&(sr.len() as u32).to_le_bytes());
             for cell in sr {
                 w_str(b, cell);
+                if b.len() > CAP {
+                    return false;
+                }
             }
         }
     }
+    b.len() <= CAP
 }
 
 fn deserialize_xray(b: &[u8]) -> Option<DatasetXray> {
     let mut d = Dec { b, cur: 0 };
     let (source_label, format, file_bytes) = (d.str()?, d.str()?, d.u64()?);
-    let (uncompressed_bytes, shard_count) = (d.opt_u64()?, d.u32()? as usize);
+    let (uncompressed_bytes, shard_count) = (d.opt_u64()?, d.u32()?);
+    let shard_count = usize::try_from(shard_count).ok()?;
     let (created_by, scan_mode) = (d.opt_str()?, d.str()?);
-    let npk = d.u16()? as usize;
+    let npk = usize::from(d.u16()?);
     let partition_keys = d.list(npk, 64, Dec::str)?;
-    let nhz = d.u16()? as usize;
+    let nhz = usize::from(d.u16()?);
     let hazards = d.list(nhz, 64, |d| {
         let (code_s, sev_s) = (d.str()?, d.str()?);
         Some(DataHazard {
@@ -308,13 +341,13 @@ fn deserialize_xray(b: &[u8]) -> Option<DatasetXray> {
             message: d.str()?,
         })
     })?;
-    let ntbl = d.u16()? as usize;
+    let ntbl = usize::from(d.u16()?);
     let tables = d.list(ntbl, 256, |d| {
         let (name, kind, row_count) = (d.str()?, d.str()?, d.opt_u64()?);
         let (row_count_exact, row_groups_or_pages) = (d.u8()? != 0, d.opt_u64()?);
-        let nix = d.u16()? as usize;
+        let nix = usize::from(d.u16()?);
         let indexes_or_fks = d.list(nix, 64, Dec::str)?;
-        let ncol = d.u32()? as usize;
+        let ncol = usize::try_from(d.u32()?).ok()?;
         if ncol > 16_384 {
             return None;
         }
@@ -337,9 +370,9 @@ fn deserialize_xray(b: &[u8]) -> Option<DatasetXray> {
                 uncompressed_bytes: d.opt_u64()?,
             })
         })?;
-        let nsr = d.u16()? as usize;
+        let nsr = usize::from(d.u16()?);
         let sample_rows = d.list(nsr, 8, |d| {
-            let ncell = d.u32()? as usize;
+            let ncell = usize::try_from(d.u32()?).ok()?;
             (ncell <= 16_384).then(|| d.list(ncell, 1024, Dec::str))?
         })?;
         Some(TableXray {
@@ -353,6 +386,9 @@ fn deserialize_xray(b: &[u8]) -> Option<DatasetXray> {
             sample_rows,
         })
     })?;
+    if d.cur != d.b.len() {
+        return None;
+    }
 
     Some(DatasetXray {
         source_label,

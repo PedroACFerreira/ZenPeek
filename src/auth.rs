@@ -1,4 +1,4 @@
-//! Keyed cache authentication (`SipHash-2-4` + superscalar `keyed_fast_hash64`),
+//! Keyed cache authentication (`SipHash-2-4` + `wyhash`-style `rapid_hash64`),
 //! pure-Rust FIPS 180-4 `sha256` release verification, and per-user CSPRNG key management.
 
 #[cfg(unix)]
@@ -91,63 +91,6 @@ pub const fn rapid_hash64(bytes: &[u8]) -> u64 {
     fold_mul128(W1 ^ (len as u64), fold_mul128(a ^ W1, b ^ seed))
 }
 
-#[inline]
-pub fn fast_hash64(bytes: &[u8]) -> u64 {
-    const K0: [u8; 16] = [
-        0x9e, 0x37, 0x79, 0xb9, 0x7f, 0x4a, 0x7c, 0x15, 0xf3, 0x9c, 0xc0, 0x60, 0x5c, 0xed, 0xc8,
-        0x34,
-    ];
-    keyed_fast_hash64(&K0, bytes)
-}
-
-pub fn keyed_fast_hash64(key: &[u8; 16], bytes: &[u8]) -> u64 {
-    const P1: u64 = 0x9e37_79b1_85eb_ca87;
-    const P2: u64 = 0xc2b2_ae3d_27d4_eb4f;
-    let k0 = le_u64(key, 0);
-    let k1 = le_u64(key, 8);
-
-    let mut off = 0usize;
-    let mut acc = if bytes.len() >= 64 {
-        let mut s = [
-            k0 ^ P1,
-            k1 ^ P2,
-            k0.rotate_left(17) ^ P2,
-            k1.rotate_left(31) ^ P1,
-            k0.wrapping_add(P1),
-            k1.wrapping_add(P2),
-            k0 ^ 0x517c_c1b7_2722_0a95,
-            k1 ^ 0x94d0_49bb_1331_11eb,
-        ];
-        while off + 64 <= bytes.len() {
-            for (lane, state) in s.iter_mut().enumerate() {
-                let w = le_u64(bytes, off + lane * 8);
-                *state = state.wrapping_add(w.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
-            }
-            off += 64;
-        }
-        let a = s[0].rotate_left(1).wrapping_add(s[1].rotate_left(7));
-        let b = s[2].rotate_left(12).wrapping_add(s[3].rotate_left(18));
-        let c = s[4].rotate_left(23).wrapping_add(s[5].rotate_left(29));
-        let d = s[6].rotate_left(37).wrapping_add(s[7].rotate_left(43));
-        mix64(a ^ b ^ c ^ d ^ (bytes.len() as u64))
-    } else {
-        mix64(k0 ^ k1.rotate_left(23) ^ (bytes.len() as u64).wrapping_mul(P1))
-    };
-
-    while off + 8 <= bytes.len() {
-        acc = mix64(acc ^ le_u64(bytes, off).wrapping_mul(P2));
-        off += 8;
-    }
-    if off < bytes.len() {
-        let mut tail = 0u64;
-        for (i, &b) in bytes[off..].iter().enumerate() {
-            tail |= u64::from(b) << (i * 8);
-        }
-        acc = mix64(acc ^ tail.wrapping_mul(P1));
-    }
-    mix64(acc ^ k1)
-}
-
 pub fn siphash24_keyed(key: &[u8; 16], data: &[u8]) -> u64 {
     let k0 = le_u64(key, 0);
     let k1 = le_u64(key, 8);
@@ -156,18 +99,20 @@ pub fn siphash24_keyed(key: &[u8; 16], data: &[u8]) -> u64 {
     let mut v2 = k0 ^ 0x6c79_6765_6e65_7261;
     let mut v3 = k1 ^ 0x7465_6462_7974_6573;
 
-    macro_rules! sipround {
-        () => {
-            v0 = v0.wrapping_add(v1);
-            v1 = v1.rotate_left(13) ^ v0;
-            v0 = v0.rotate_left(32);
-            v2 = v2.wrapping_add(v3);
-            v3 = v3.rotate_left(16) ^ v2;
-            v0 = v0.wrapping_add(v3);
-            v3 = v3.rotate_left(21) ^ v0;
-            v2 = v2.wrapping_add(v1);
-            v1 = v1.rotate_left(17) ^ v2;
-            v2 = v2.rotate_left(32);
+    macro_rules! siprounds {
+        ($n:literal) => {
+            for _ in 0..$n {
+                v0 = v0.wrapping_add(v1);
+                v1 = v1.rotate_left(13) ^ v0;
+                v0 = v0.rotate_left(32);
+                v2 = v2.wrapping_add(v3);
+                v3 = v3.rotate_left(16) ^ v2;
+                v0 = v0.wrapping_add(v3);
+                v3 = v3.rotate_left(21) ^ v0;
+                v2 = v2.wrapping_add(v1);
+                v1 = v1.rotate_left(17) ^ v2;
+                v2 = v2.rotate_left(32);
+            }
         };
     }
 
@@ -175,8 +120,7 @@ pub fn siphash24_keyed(key: &[u8; 16], data: &[u8]) -> u64 {
     while off + 8 <= data.len() {
         let m = le_u64(data, off);
         v3 ^= m;
-        sipround!();
-        sipround!();
+        siprounds!(2);
         v0 ^= m;
         off += 8;
     }
@@ -185,14 +129,10 @@ pub fn siphash24_keyed(key: &[u8; 16], data: &[u8]) -> u64 {
         b |= u64::from(byte) << (i * 8);
     }
     v3 ^= b;
-    sipround!();
-    sipround!();
+    siprounds!(2);
     v0 ^= b;
     v2 ^= 0xff;
-    sipround!();
-    sipround!();
-    sipround!();
-    sipround!();
+    siprounds!(4);
     v0 ^ v1 ^ v2 ^ v3
 }
 

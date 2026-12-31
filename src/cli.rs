@@ -14,7 +14,7 @@ pub enum CommandKind {
     UnwireAgents,
     Update { args: Vec<OsString> },
     AutoUpdate { args: Vec<OsString> },
-    Uninstall { purge: bool },
+    Uninstall { purge: bool, dry_run: bool },
     Help,
     Version,
 }
@@ -58,7 +58,7 @@ USAGE:
   zpeek diff <OLD_DATASET> <NEW_DATASET>
 
 OPTIONS:
-      --full               Exact full-file pass (exact row count + HLL distincts on CSV/JSONL/SQLite)
+      --full               Exact full-file pass (exact row count + HLL distincts on CSV/JSONL; deeper B-tree walk on SQLite)
   -s, --sample <N>         Number of width-clamped sample rows to show [default: 3]
   -c, --columns <PAT>      Comma-separated column names or prefix/suffix globs (e.g. user_*,amount)
   -t, --table <NAME>       Filter to a single table in SQLite / DuckDB
@@ -81,7 +81,7 @@ MAINTENANCE & AGENTS:
       --stats              Show local opt-in telemetry summary (ZPEEK_TELEMETRY=1)
       --update [--check]   Verify SHA256SUMS and update from GitHub Releases (--force to reinstall)
       --auto-update [MODE] Configure 24h background updates: on, off, or status
-      --uninstall          Unwire agents and remove zpeek (--purge to clear cache)
+      --uninstall          Unwire agents and remove zpeek (--purge to clear cache, --dry-run to preview)
   -h, --help               Print help
   -V, --version            Print version
 ";
@@ -91,141 +91,277 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
-    let raw: Vec<String> = args.into_iter().map(Into::into).collect();
-    if let Some(first) = raw.first() {
-        if first == "--update" {
-            let args = raw[1..].iter().map(OsString::from).collect();
-            return Ok(CliOptions { cmd: CommandKind::Update { args }, ..Default::default() });
-        }
-        if first == "--auto-update" || first.starts_with("--auto-update=") {
-            let mut args: Vec<OsString> =
-                first.split_once('=').map(|(_, v)| OsString::from(v)).into_iter().collect();
-            args.extend(raw[1..].iter().map(OsString::from));
-            return Ok(CliOptions { cmd: CommandKind::AutoUpdate { args }, ..Default::default() });
-        }
-    }
+    parse_args_os(args.into_iter().map(|s| OsString::from(s.into())))
+}
 
-    let (mut opts, mut pos, mut special) = (CliOptions::default(), Vec::<String>::new(), None);
-    let (mut fix_flag, mut purge_flag, mut passthrough) = (false, false, false);
+pub fn parse_args_os<I, S>(args: I) -> Result<CliOptions, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    let raw: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let (mut opts, mut pos, mut special) = (CliOptions::default(), Vec::<OsString>::new(), None);
+    let (mut fix_flag, mut purge_flag, mut dry_run_flag) = (false, false, false);
+    let (mut passthrough, mut first_pos_escaped) = (false, false);
     let (mut upd_args, mut i) = (Vec::<OsString>::new(), 0usize);
 
     while i < raw.len() {
-        let a = &raw[i];
-        if passthrough || a == "-" {
-            pos.push(a.clone());
+        let a_os = &raw[i];
+        if passthrough || a_os == "-" {
+            pos.push(a_os.clone());
             i += 1;
             continue;
         }
+        let Some(a) = a_os.to_str() else {
+            let lossy = a_os.to_string_lossy();
+            if lossy.starts_with('-') {
+                return Err(format!("unknown option `{lossy}` (run `zpeek --help`)"));
+            }
+            pos.push(a_os.clone());
+            i += 1;
+            continue;
+        };
         if a == "--" {
+            first_pos_escaped = pos.is_empty();
             passthrough = true;
             i += 1;
             continue;
         }
-        let (flag, inline_val) = match a.split_once('=') {
-            Some((k, v)) if k.starts_with("--") => (k, Some(v)),
-            _ => (a.as_str(), None),
+        let ab = a.as_bytes();
+        let (flag, inline_val) = if let Some((k, v)) = a.split_once('=')
+            && k.starts_with('-')
+            && k.len() >= 2
+        {
+            (k, Some(v))
+        } else if ab.len() > 2 && matches!(&ab[..2], b"-s" | b"-c" | b"-t") {
+            (&a[..2], Some(&a[2..]))
+        } else {
+            (a, None)
         };
-        let mut next_val = |err: &str| -> Result<String, String> {
+        let no_val = || -> Result<(), String> {
+            if inline_val.is_some() {
+                Err(format!("option `{flag}` does not take a value"))
+            } else {
+                Ok(())
+            }
+        };
+        let opt_path = || -> Result<Option<PathBuf>, String> {
+            match inline_val {
+                Some("") => Err(format!("`{flag}` requires a non-empty file path")),
+                Some(v) => Ok(Some(PathBuf::from(v))),
+                None => Ok(None),
+            }
+        };
+        let mut next_val_str = |err: &str| -> Result<String, String> {
             if let Some(v) = inline_val {
                 Ok(v.to_string())
             } else {
                 i += 1;
-                raw.get(i).cloned().ok_or_else(|| err.to_string())
+                raw.get(i).map(|v| v.to_string_lossy().into_owned()).ok_or_else(|| err.to_string())
             }
         };
 
         match flag {
-            "-h" | "--help" => return Ok(CliOptions { cmd: CommandKind::Help, ..opts }),
-            "-V" | "--version" => return Ok(CliOptions { cmd: CommandKind::Version, ..opts }),
-            "--full" => opts.full_scan = true,
-            "--hazards-only" => opts.hazards_only = true,
-            "--json" => opts.json = true,
-            "--llm" => opts.llm = true,
-            "--no-color" => opts.no_color = true,
-            "--cache" => opts.use_cache = true,
-            "--no-cache" => opts.use_cache = false,
-            "--fix" => fix_flag = true,
-            "--purge" => purge_flag = true,
-            "--check" | "--force" | "--quiet-auto" => upd_args.push(OsString::from(flag)),
-            "--audit-agents" => special = Some(CommandKind::AuditAgents { fix: false }),
-            "--unwire-agents" => special = Some(CommandKind::UnwireAgents),
-            "--doctor" => special = Some(CommandKind::Doctor),
-            "--verify" => special = Some(CommandKind::Verify { target: None }),
-            "--bench" => special = Some(CommandKind::Bench { target: None }),
-            "--stats" => special = Some(CommandKind::Stats),
-            "--update" => special = Some(CommandKind::Update { args: Vec::new() }),
+            "-h" | "--help" => {
+                no_val()?;
+                return Ok(CliOptions { cmd: CommandKind::Help, ..opts });
+            }
+            "-V" | "--version" => {
+                no_val()?;
+                return Ok(CliOptions { cmd: CommandKind::Version, ..opts });
+            }
+            "--full" => (no_val()?, opts.full_scan = true).1,
+            "--hazards-only" => (no_val()?, opts.hazards_only = true).1,
+            "--json" => (no_val()?, opts.json = true).1,
+            "--llm" => (no_val()?, opts.llm = true).1,
+            "--no-color" => (no_val()?, opts.no_color = true).1,
+            "--cache" => (no_val()?, opts.use_cache = true).1,
+            "--no-cache" => (no_val()?, opts.use_cache = false).1,
+            "--fix" => (no_val()?, fix_flag = true).1,
+            "--purge" => (no_val()?, purge_flag = true).1,
+            "--dry-run" => (no_val()?, dry_run_flag = true).1,
+            "--check" | "--force" | "--quiet-auto" => {
+                no_val()?;
+                upd_args.push(OsString::from(flag));
+            }
+            "--audit-agents" => {
+                no_val()?;
+                if special.replace(CommandKind::AuditAgents { fix: false }).is_some() {
+                    return Err("conflicting maintenance options".into());
+                }
+            }
+            "--unwire-agents" => {
+                no_val()?;
+                if special.replace(CommandKind::UnwireAgents).is_some() {
+                    return Err("conflicting maintenance options".into());
+                }
+            }
+            "--doctor" => {
+                no_val()?;
+                if special.replace(CommandKind::Doctor).is_some() {
+                    return Err("conflicting maintenance options".into());
+                }
+            }
+            "--verify" => {
+                let target = opt_path()?;
+                if special.replace(CommandKind::Verify { target }).is_some() {
+                    return Err("conflicting maintenance options".into());
+                }
+            }
+            "--bench" => {
+                let target = opt_path()?;
+                if special.replace(CommandKind::Bench { target }).is_some() {
+                    return Err("conflicting maintenance options".into());
+                }
+            }
+            "--stats" => {
+                no_val()?;
+                if special.replace(CommandKind::Stats).is_some() {
+                    return Err("conflicting maintenance options".into());
+                }
+            }
+            "--update" => {
+                no_val()?;
+                if special.replace(CommandKind::Update { args: Vec::new() }).is_some() {
+                    return Err("conflicting maintenance options".into());
+                }
+            }
             "--auto-update" => {
                 let mut m = Vec::new();
                 if let Some(v) = inline_val {
                     m.push(OsString::from(v));
                 }
-                special = Some(CommandKind::AutoUpdate { args: m });
+                if special.replace(CommandKind::AutoUpdate { args: m }).is_some() {
+                    return Err("conflicting maintenance options".into());
+                }
             }
-            "--uninstall" => special = Some(CommandKind::Uninstall { purge: false }),
+            "--uninstall" => {
+                no_val()?;
+                if special
+                    .replace(CommandKind::Uninstall { purge: false, dry_run: false })
+                    .is_some()
+                {
+                    return Err("conflicting maintenance options".into());
+                }
+            }
             "-s" | "--sample" => {
-                let v = next_val("--sample requires a row count")?;
+                let v = next_val_str("--sample requires a row count")?;
                 opts.sample_limit =
                     v.parse::<usize>().map_err(|_| format!("invalid --sample `{v}`"))?;
             }
             "-c" | "--columns" => {
-                let v = next_val("--columns requires a pattern")?;
+                let v = next_val_str("--columns requires a pattern")?;
                 opts.col_filters
                     .extend(v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(Into::into));
             }
             "-t" | "--table" => {
-                opts.table_filter = Some(next_val("--table requires a name")?);
+                opts.table_filter = Some(next_val_str("--table requires a name")?);
             }
             s if s.starts_with('-') => {
                 return Err(format!("unknown option `{s}` (run `zpeek --help`)"));
             }
-            _ => pos.push(a.clone()),
+            _ => pos.push(a_os.clone()),
         }
         i += 1;
     }
 
-    if let Some(cmd) = special {
-        opts.cmd = match cmd {
-            CommandKind::AuditAgents { .. } => CommandKind::AuditAgents { fix: fix_flag },
-            CommandKind::Verify { .. } => {
-                CommandKind::Verify { target: pos.first().map(PathBuf::from) }
-            }
-            CommandKind::Bench { .. } => {
-                CommandKind::Bench { target: pos.first().map(PathBuf::from) }
-            }
-            CommandKind::Update { .. } => {
-                upd_args.extend(pos.into_iter().map(OsString::from));
-                CommandKind::Update { args: upd_args }
-            }
-            CommandKind::AutoUpdate { mut args } => {
-                args.extend(pos.into_iter().map(OsString::from));
-                CommandKind::AutoUpdate { args }
-            }
-            CommandKind::Uninstall { .. } => CommandKind::Uninstall { purge: purge_flag },
-            other => other,
-        };
-        return Ok(opts);
+    if fix_flag && !matches!(special, Some(CommandKind::AuditAgents { .. })) {
+        return Err("`--fix` is only valid with `--audit-agents`".into());
     }
-
-    if !upd_args.is_empty() {
+    if purge_flag && !matches!(special, Some(CommandKind::Uninstall { .. })) {
+        return Err("`--purge` is only valid with `--uninstall`".into());
+    }
+    if dry_run_flag && !matches!(special, Some(CommandKind::Uninstall { .. })) {
+        return Err("`--dry-run` is only valid with `--uninstall`".into());
+    }
+    if !upd_args.is_empty() && !matches!(special, Some(CommandKind::Update { .. })) {
         return Err(format!(
             "unknown option `{}` (run `zpeek --help`)",
             upd_args[0].to_string_lossy()
         ));
     }
 
-    match pos.first().map(String::as_str) {
-        None if !std::io::IsTerminal::is_terminal(&std::io::stdin()) => {
+    if let Some(cmd) = special {
+        let reject_pos = |ps: &[OsString]| -> Result<(), String> {
+            if let Some(extra) = ps.first() {
+                Err(format!("unexpected argument `{}`", extra.to_string_lossy()))
+            } else {
+                Ok(())
+            }
+        };
+        let resolve_opt_target =
+            |inl: Option<PathBuf>, ps: Vec<OsString>| -> Result<Option<PathBuf>, String> {
+                if inl.is_some() {
+                    reject_pos(&ps)?;
+                    Ok(inl)
+                } else if ps.len() > 1 {
+                    Err(format!("unexpected argument `{}`", ps[1].to_string_lossy()))
+                } else {
+                    Ok(ps.into_iter().next().map(PathBuf::from))
+                }
+            };
+        opts.cmd = match cmd {
+            CommandKind::AuditAgents { .. } => {
+                reject_pos(&pos)?;
+                CommandKind::AuditAgents { fix: fix_flag }
+            }
+            CommandKind::Doctor | CommandKind::Stats | CommandKind::UnwireAgents => {
+                reject_pos(&pos)?;
+                cmd
+            }
+            CommandKind::Verify { target } => {
+                let target = resolve_opt_target(target, pos)?;
+                if target.as_deref() == Some(std::path::Path::new("-")) {
+                    return Err(
+                        "`--verify` requires a seekable file path, not `-` (`stdin`)".into()
+                    );
+                }
+                CommandKind::Verify { target }
+            }
+            CommandKind::Bench { target } => {
+                CommandKind::Bench { target: resolve_opt_target(target, pos)? }
+            }
+            CommandKind::Update { .. } => {
+                upd_args.extend(pos);
+                CommandKind::Update { args: upd_args }
+            }
+            CommandKind::AutoUpdate { mut args } => {
+                args.extend(pos);
+                CommandKind::AutoUpdate { args }
+            }
+            CommandKind::Uninstall { .. } => {
+                reject_pos(&pos)?;
+                CommandKind::Uninstall { purge: purge_flag, dry_run: dry_run_flag }
+            }
+            other => other,
+        };
+        return Ok(opts);
+    }
+
+    match pos.first().and_then(|s| s.to_str()) {
+        None if pos.is_empty() && !std::io::IsTerminal::is_terminal(&std::io::stdin()) => {
             opts.cmd = CommandKind::Xray { targets: vec![PathBuf::from("-")] };
         }
-        None => opts.cmd = CommandKind::Help,
-        Some("diff") if !PathBuf::from("diff").exists() => {
+        None if pos.is_empty() => opts.cmd = CommandKind::Help,
+        Some("diff")
+            if !first_pos_escaped && (pos.len() != 1 || !PathBuf::from("diff").exists()) =>
+        {
             if pos.len() != 3 {
                 return Err("usage: zpeek diff <OLD_DATASET> <NEW_DATASET>".to_string());
             }
-            opts.cmd =
-                CommandKind::Diff { left: PathBuf::from(&pos[1]), right: PathBuf::from(&pos[2]) };
+            let (left, right) = (PathBuf::from(&pos[1]), PathBuf::from(&pos[2]));
+            if left == std::path::Path::new("-") && right == std::path::Path::new("-") {
+                return Err("`zpeek diff` cannot read both datasets from `-` (`stdin`)".to_string());
+            }
+            opts.cmd = CommandKind::Diff { left, right };
         }
-        _ => opts.cmd = CommandKind::Xray { targets: pos.into_iter().map(PathBuf::from).collect() },
+        _ => {
+            let targets: Vec<PathBuf> = pos.into_iter().map(PathBuf::from).collect();
+            if targets.iter().filter(|p| p.as_path() == std::path::Path::new("-")).count() > 1 {
+                return Err("`zpeek` cannot read `-` (`stdin`) more than once".to_string());
+            }
+            opts.cmd = CommandKind::Xray { targets };
+        }
     }
     Ok(opts)
 }

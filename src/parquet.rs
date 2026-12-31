@@ -5,6 +5,7 @@
 //! plus at most one `<= 256 KiB` first-page probe per sampled column.
 
 use std::{
+    borrow::Cow,
     cmp::Ordering,
     collections::{BTreeSet, HashMap},
     fmt::Write as _,
@@ -13,41 +14,42 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 
 use crate::{
     hazards::DataHazard,
-    sketch::{ColumnXray, DatasetXray, TableXray},
+    sketch::{
+        ColumnXray, DatasetXray, TableXray, current_sample_cap, decompress_lz4_frame_into,
+        decompress_lz4_raw_prefix, decompress_zstd_into, f16_to_f32, format_epoch_days,
+        format_epoch_ts, format_scaled_decimal, format_time_hms_ms, lz_copy_within,
+    },
     sys::{
-        check_umbrella_dir, clamp_cell_str, is_symlink_or_reparse, le_i32, le_i64, le_u32, le_u64,
-        open_regular_ro, pread_full, sanitize_tty_str,
+        FileStamp, check_umbrella_dir, clamp_cell_str, format_clean_f32, format_clean_f64, le_i32,
+        le_i64, le_u16, le_u32, le_u64, open_regular_ro, pread_full, sanitize_tty_str,
+        trim_utf8_trunc,
     },
 };
 
-const MAX_FOOTER_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FOOTER_BYTES: usize = 6 * 1024 * 1024;
 const INITIAL_TAIL_PROBE: usize = 64 * 1024;
 const MAX_SAMPLE_COLS: usize = 16;
 const MAX_PAGE_PROBE_BYTES: usize = 256 * 1024;
-const MAX_SCHEMA_ELEMS: usize = 4096;
+const MAX_SCHEMA_ELEMS: usize = 65_536;
+const MAX_PROFILED_LEAVES: usize = 4096;
 const STAT_RAW_CAP: usize = 136;
 
-static LARGE_FOOTER_BUF: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
-
-fn release_large_footer_buf() {
-    *LARGE_FOOTER_BUF.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Vec::new();
-}
-
-#[derive(Clone, Debug, Default)]
-struct RawSchemaElem {
+#[derive(Default)]
+struct RawSchemaElemRef<'a> {
     phys_type: Option<i32>,
     type_length: Option<i32>,
     repetition: Option<i32>,
-    name: String,
+    name: &'a [u8],
     num_children: Option<i32>,
     converted_type: Option<i32>,
     scale: Option<i32>,
     precision: Option<i32>,
-    logical_label: Option<String>,
+    logical_label: Option<Cow<'static, str>>,
+    ts_utc: Option<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -60,6 +62,7 @@ struct LeafColSchema {
     max_rep_level: u16,
     display_type: String,
     scale: i32,
+    ts_utc: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -87,7 +90,7 @@ impl StatBound {
         want_ord: Ordering,
     ) {
         if (leaf.phys_type != 6 && leaf.phys_type != 7 && val.len() > 256)
-            || (leaf.display_type.starts_with("decimal(") && val.len() > 16)
+            || (leaf.display_type.starts_with("decimal(") && val.len() > 32)
         {
             self.invalid = true;
             return;
@@ -97,27 +100,26 @@ impl StatBound {
         } else {
             (already_capped, val, orig_len)
         };
-        if let Some(ref cur) = self.raw {
-            let ord = if cand_capped || self.capped {
-                (cand, cand_capped).cmp(&(cur.as_ref(), self.capped))
-            } else {
-                compare_stat_bytes(leaf, cand, cur)
-            };
-            if ord == want_ord {
-                self.raw = Some(cand.into());
-                self.capped = cand_capped;
-                self.orig_len = cand_orig;
-            } else if ord == Ordering::Equal
-                && cand_capped
-                && self.capped
-                && self.orig_len != cand_orig
-            {
-                self.orig_len = None;
+        let replace = match &self.raw {
+            None => true,
+            Some(cur) => {
+                let ord = if cand_capped || self.capped {
+                    (cand, cand_capped).cmp(&(cur.as_ref(), self.capped))
+                } else {
+                    compare_stat_bytes(leaf, cand, cur)
+                };
+                if ord == Ordering::Equal
+                    && cand_capped
+                    && self.capped
+                    && self.orig_len != cand_orig
+                {
+                    self.orig_len = None;
+                }
+                ord == want_ord
             }
-        } else {
-            self.raw = Some(cand.into());
-            self.capped = cand_capped;
-            self.orig_len = cand_orig;
+        };
+        if replace {
+            (self.raw, self.capped, self.orig_len) = (Some(cand.into()), cand_capped, cand_orig);
         }
     }
 
@@ -159,6 +161,7 @@ struct ShardOk {
     leaves: Vec<LeafColSchema>,
     accs: Vec<ColStatAcc>,
     orig_col_count: usize,
+    footer_bytes: usize,
     merged_in_place: bool,
     schema_drifted: bool,
     num_rows: u64,
@@ -174,14 +177,14 @@ struct ShardInspection {
 }
 
 #[inline]
+fn leaf_type_eq(a: &LeafColSchema, b: &LeafColSchema) -> bool {
+    a.phys_type == b.phys_type && a.display_type == b.display_type && a.scale == b.scale
+}
+
+#[inline]
 fn schemas_match_exact(a: &[LeafColSchema], b: &[LeafColSchema]) -> bool {
     a.len() == b.len()
-        && a.iter().zip(b).all(|(x, y)| {
-            x.path_dotted == y.path_dotted
-                && x.display_type == y.display_type
-                && x.phys_type == y.phys_type
-                && x.scale == y.scale
-        })
+        && a.iter().zip(b).all(|(x, y)| x.path_dotted == y.path_dotted && leaf_type_eq(x, y))
 }
 
 #[inline]
@@ -193,9 +196,14 @@ fn schemas_sig_differ(a: &[LeafColSchema], b: &[LeafColSchema], orig_b_len: usiz
             .any(|(x, y)| x.path_dotted != y.path_dotted || x.display_type != y.display_type)
 }
 
-pub fn xray_parquet_file(path: &Path) -> io::Result<DatasetXray> {
+pub fn xray_parquet_opened(
+    path: &Path,
+    file: &fs::File,
+    stamp: &FileStamp,
+) -> io::Result<DatasetXray> {
     let mut tail_buf = Vec::with_capacity(INITIAL_TAIL_PROBE);
-    xray_parquet_file_inner(path, true, &mut tail_buf)
+    let ins = inspect_parquet_opened(file, stamp, true, None, &mut tail_buf)?;
+    Ok(finish_single_parquet_xray(path, ins))
 }
 
 fn inspect_parquet_shard(
@@ -205,29 +213,42 @@ fn inspect_parquet_shard(
     tail: &mut Vec<u8>,
 ) -> io::Result<ShardInspection> {
     let (file, stamp) = open_regular_ro(path)?;
+    inspect_parquet_opened(&file, &stamp, decode_samples, in_place, tail)
+}
+
+fn inspect_parquet_opened(
+    file: &fs::File,
+    stamp: &FileStamp,
+    decode_samples: bool,
+    in_place: Option<(&[LeafColSchema], &mut [ColStatAcc])>,
+    tail: &mut Vec<u8>,
+) -> io::Result<ShardInspection> {
     let mut hazards = Vec::new();
     let fail = |hz| Ok(ShardInspection { file_bytes: stamp.size, hazards: hz, ok: None });
+    let fail1 = |c, loc: &str, msg: String| fail(vec![DataHazard::err(c, loc, msg)]);
     if stamp.size < 12 {
-        return fail(vec![DataHazard::err(
-            "TRUNCATED_TRAILER",
-            "file",
-            format!(
-                "Parquet file is only {} bytes (minimum valid Parquet is 12 bytes)",
-                stamp.size
-            ),
-        )]);
+        let msg = format!(
+            "Parquet file is only {} bytes (minimum valid Parquet is 12 bytes)",
+            stamp.size
+        );
+        return fail1("TRUNCATED_TRAILER", "file", msg);
     }
     let probe_len = stamp.size.min(INITIAL_TAIL_PROBE as u64) as usize;
     let probe_off = stamp.size - probe_len as u64;
     tail.resize(probe_len, 0);
-    let got = pread_full(&file, &mut tail[..probe_len], probe_off)?;
+    let got = pread_full(file, &mut tail[..probe_len], probe_off)?;
     let mut magic_head = [0u8; 4];
     let head_ok = if probe_off == 0 {
         got >= 4 && &tail[0..4] == b"PAR1"
     } else {
-        pread_full(&file, &mut magic_head, 0)? >= 4 && &magic_head == b"PAR1"
+        pread_full(file, &mut magic_head, 0)? >= 4 && &magic_head == b"PAR1"
     };
+    const PARE_MSG: &str =
+        "Parquet Modular Encryption (`PARE`) detected — key required to read footer";
     if !head_ok {
+        if magic_head == *b"PARE" || (probe_off == 0 && got >= 4 && &tail[0..4] == b"PARE") {
+            return fail1("ENCRYPTED_PARQUET", "offset:0", PARE_MSG.into());
+        }
         hazards.push(DataHazard::err(
             "TRUNCATED_TRAILER",
             "offset:0",
@@ -235,24 +256,20 @@ fn inspect_parquet_shard(
         ));
     }
     if got < 8 || &tail[got - 4..got] != b"PAR1" {
-        let enc = tail.get(got.saturating_sub(4)..got) == Some(b"PARE");
-        hazards.push(if enc {
-            DataHazard::err(
-                "ENCRYPTED_PARQUET",
-                "trailer",
-                "Parquet Modular Encryption (`PARE`) detected — key required to read footer",
-            )
+        hazards.push(if tail.get(got.saturating_sub(4)..got) == Some(b"PARE") {
+            DataHazard::err("ENCRYPTED_PARQUET", "trailer", PARE_MSG)
         } else {
+            let loc = format!("offset:{}", stamp.size.saturating_sub(4));
             DataHazard::err(
                 "TRUNCATED_TRAILER",
-                format!("offset:{}", stamp.size.saturating_sub(4)),
+                loc,
                 "missing trailing `PAR1` magic — incomplete or crashed Parquet write",
             )
         });
         return fail(hazards);
     }
     let footer_len = le_u32(tail, got - 8) as usize;
-    if footer_len == 0 || footer_len > MAX_FOOTER_BYTES || (footer_len as u64) + 8 > stamp.size {
+    if footer_len == 0 || (footer_len as u64) + 8 > stamp.size {
         let msg = format!(
             "corrupt Parquet footer length ({footer_len} bytes vs file size {})",
             stamp.size
@@ -260,7 +277,13 @@ fn inspect_parquet_shard(
         hazards.push(DataHazard::err("TRUNCATED_TRAILER", "footer_len", msg));
         return fail(hazards);
     }
+    if footer_len > MAX_FOOTER_BYTES {
+        let msg = format!("Parquet footer ({footer_len} bytes) exceeds 6 MiB safety cap");
+        hazards.push(DataHazard::err("FOOTER_TOO_LARGE", "footer_len", msg));
+        return fail(hazards);
+    }
 
+    let decode_samples = decode_samples && crate::sketch::current_sample_cap() > 0;
     let sample_leaves_ref = in_place.as_ref().map(|(bl, _)| *bl);
     let parsed_res = if footer_len + 8 <= got {
         parse_and_aggregate_footer_into(
@@ -269,14 +292,14 @@ fn inspect_parquet_shard(
             in_place,
         )
     } else {
-        let mut shared = LARGE_FOOTER_BUF.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if shared.len() < footer_len {
-            shared.resize(footer_len, 0);
-        }
-        if pread_full(&file, &mut shared[..footer_len], stamp.size - 8 - footer_len as u64)?
+        static BIG_FOOTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _big_guard = (footer_len > 256 * 1024)
+            .then(|| BIG_FOOTER_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+        crate::sys::resize_exact_zeroed(tail, footer_len);
+        if pread_full(file, &mut tail[..footer_len], stamp.size - 8 - footer_len as u64)?
             < footer_len
         {
-            drop(shared);
+            *tail = Vec::with_capacity(INITIAL_TAIL_PROBE);
             hazards.push(DataHazard::err(
                 "TRUNCATED_TRAILER",
                 "footer",
@@ -284,29 +307,26 @@ fn inspect_parquet_shard(
             ));
             return fail(hazards);
         }
-        parse_and_aggregate_footer_into(&shared[..footer_len], decode_samples, in_place)
+        let res = parse_and_aggregate_footer_into(&tail[..footer_len], decode_samples, in_place);
+        *tail = Vec::with_capacity(INITIAL_TAIL_PROBE);
+        res
     };
-    let (summary, orig_col_count, merged_in_place, schema_drifted) = match parsed_res {
+    let (s, orig_col_count, merged_in_place, schema_drifted) = match parsed_res {
         Ok(s) => s,
         Err(msg) => {
             hazards.push(DataHazard::err("CORRUPT_FOOTER", "FileMetaData", msg));
             return fail(hazards);
         }
     };
-    let sample_rows = if decode_samples && summary.num_rows > 0 {
-        let sl = if merged_in_place {
-            sample_leaves_ref.unwrap_or(&summary.leaves)
-        } else {
-            &summary.leaves
-        };
-        decode_sample_rows(
-            &file,
-            stamp.size,
-            sl,
-            summary.num_rows,
-            &summary.rg0_chunks,
-            &mut hazards,
-        )
+    if orig_col_count > MAX_PROFILED_LEAVES {
+        let msg = format!(
+            "Parquet schema has {orig_col_count} leaf columns; profiling first {MAX_PROFILED_LEAVES}"
+        );
+        hazards.push(DataHazard::warn("WIDE_SCHEMA", "schema", msg));
+    }
+    let sample_rows = if decode_samples && s.num_rows > 0 {
+        let sl = if merged_in_place { sample_leaves_ref.unwrap_or(&s.leaves) } else { &s.leaves };
+        decode_sample_rows(file, stamp.size, sl, s.num_rows, &s.rg0_chunks, &mut hazards)
     } else {
         Vec::new()
     };
@@ -315,68 +335,60 @@ fn inspect_parquet_shard(
         file_bytes: stamp.size,
         hazards,
         ok: Some(ShardOk {
-            leaves: summary.leaves,
-            accs: summary.accs,
+            leaves: s.leaves,
+            accs: s.accs,
             orig_col_count,
+            footer_bytes: footer_len,
             merged_in_place,
             schema_drifted,
-            num_rows: summary.num_rows,
-            row_group_count: summary.row_group_count as u64,
-            created_by: summary.created_by,
+            num_rows: s.num_rows,
+            row_group_count: s.row_group_count as u64,
+            created_by: s.created_by,
             sample_rows,
         }),
     })
 }
 
-fn xray_parquet_file_inner(
-    path: &Path,
-    decode_samples: bool,
-    tail: &mut Vec<u8>,
-) -> io::Result<DatasetXray> {
-    let ins = inspect_parquet_shard(path, decode_samples, None, tail)?;
-    release_large_footer_buf();
+fn finish_single_parquet_xray(path: &Path, ins: ShardInspection) -> DatasetXray {
     let Some(ok) = ins.ok else {
-        return Ok(DatasetXray::empty(
+        return DatasetXray::empty(
             path,
             "parquet",
             ins.file_bytes,
             "footer_zero_scan",
             ins.hazards,
-        ));
+        );
     };
-    let (columns, total_comp, total_uncomp) =
-        finalize_parquet_columns(ok.leaves, ok.accs, ok.num_rows);
-
-    Ok(DatasetXray {
+    let (columns, tc, tu) = finalize_parquet_columns(ok.leaves, ok.accs, ok.num_rows);
+    let ratio = (tc > 0 && tu > 0).then(|| {
+        format!(
+            "compression_ratio={:.2}x ({} row_groups)",
+            tu as f64 / (tc as f64),
+            ok.row_group_count
+        )
+    });
+    DatasetXray {
         source_label: path.display().to_string(),
-        format: "parquet".to_string(),
+        format: "parquet".into(),
         file_bytes: ins.file_bytes,
-        uncompressed_bytes: (total_uncomp > 0).then_some(total_uncomp),
+        uncompressed_bytes: (tu > 0).then_some(tu),
         shard_count: 1,
         created_by: ok.created_by,
         partition_keys: extract_hive_partitions(path),
-        cache_status: "miss".to_string(),
-        scan_mode: "footer_zero_scan".to_string(),
+        cache_status: "miss".into(),
+        scan_mode: "footer_zero_scan".into(),
         tables: vec![TableXray {
-            name: path.file_stem().and_then(|s| s.to_str()).unwrap_or("parquet").to_string(),
-            kind: "dataset".to_string(),
+            name: path.file_stem().and_then(|s| s.to_str()).unwrap_or("parquet").into(),
+            kind: "dataset".into(),
             row_count: Some(ok.num_rows),
             row_count_exact: true,
             row_groups_or_pages: Some(ok.row_group_count),
             columns,
-            indexes_or_fks: if total_comp > 0 && total_uncomp > 0 {
-                vec![format!(
-                    "compression_ratio={:.2}x ({} row_groups)",
-                    total_uncomp as f64 / (total_comp.max(1) as f64),
-                    ok.row_group_count
-                )]
-            } else {
-                Vec::new()
-            },
+            indexes_or_fks: ratio.into_iter().collect(),
             sample_rows: ok.sample_rows,
         }],
         hazards: ins.hazards,
-    })
+    }
 }
 
 /// Rolls up a directory of partitioned `.parquet` shards (`dir/**/*.parquet`) via footer-only `pread`
@@ -402,6 +414,7 @@ pub fn xray_parquet_directory(dir: &Path) -> io::Result<DatasetXray> {
         rows: u64,
         rgs: u64,
         shards_ok: usize,
+        max_footer_bytes: usize,
         had_corrupt_shard: bool,
         part_keys: BTreeSet<String>,
         hazards: Vec<DataHazard>,
@@ -435,13 +448,21 @@ pub fn xray_parquet_directory(dir: &Path) -> io::Result<DatasetXray> {
             ));
         }
 
-        fn absorb(&mut self, shard_path: &Path, ins: ShardInspection) {
-            for pk in extract_hive_partitions(shard_path) {
-                if let Some((k, _)) = pk.split_once('=') {
-                    self.part_keys.insert(k.to_string());
+        fn absorb(&mut self, root_dir: &Path, shard_path: &Path, ins: ShardInspection) {
+            let rel = shard_path.strip_prefix(root_dir).unwrap_or(shard_path);
+            if let Some(parent) = rel.parent() {
+                for comp in parent.components() {
+                    if let Some((k, v)) = comp.as_os_str().to_str().and_then(|s| s.split_once('='))
+                        && !k.is_empty()
+                        && !v.is_empty()
+                        && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        && !self.part_keys.contains(k)
+                    {
+                        self.part_keys.insert(k.to_string());
+                    }
                 }
             }
-            self.file_bytes += ins.file_bytes;
+            self.file_bytes = self.file_bytes.saturating_add(ins.file_bytes);
             self.had_corrupt_shard |= ins.hazards.iter().any(|h| h.severity == "error");
             let sname = shard_path.file_name().and_then(|n| n.to_str()).unwrap_or("shard");
             for hz in ins.hazards {
@@ -451,8 +472,15 @@ pub fn xray_parquet_directory(dir: &Path) -> io::Result<DatasetXray> {
                 self.had_corrupt_shard = true;
                 return;
             };
-            (self.rows, self.rgs, self.shards_ok) =
-                (self.rows + ok.num_rows, self.rgs + ok.row_group_count, self.shards_ok + 1);
+            self.max_footer_bytes = self.max_footer_bytes.max(ok.footer_bytes);
+            if let Some(rsum) = self.rows.checked_add(ok.num_rows) {
+                self.rows = rsum;
+            } else {
+                self.rows = u64::MAX;
+                self.had_corrupt_shard = true;
+            }
+            (self.rgs, self.shards_ok) =
+                (self.rgs.saturating_add(ok.row_group_count), self.shards_ok + 1);
             if self.created_by.is_none() {
                 self.created_by = ok.created_by;
             }
@@ -492,19 +520,23 @@ pub fn xray_parquet_directory(dir: &Path) -> io::Result<DatasetXray> {
                     };
                     if let Some(oi) = found_i {
                         let (ol, src) = (&ok.leaves[oi], core::mem::take(&mut ok_accs[oi]));
-                        if (ol.phys_type, &ol.display_type, ol.scale)
-                            == (bl.phys_type, &bl.display_type, bl.scale)
-                        {
+                        if leaf_type_eq(ol, bl) {
                             merge_col_stat_acc(dst, src, bl);
                         } else {
+                            let (ns, n_ovf) = match dst.null_sum.checked_add(src.null_sum) {
+                                Some(s) => (s, false),
+                                None => (u64::MAX, true),
+                            };
                             (dst.val_sum, dst.null_sum, dst.comp_sum, dst.uncomp_sum) = (
-                                dst.val_sum + src.val_sum,
-                                dst.null_sum + src.null_sum,
-                                dst.comp_sum + src.comp_sum,
-                                dst.uncomp_sum + src.uncomp_sum,
+                                dst.val_sum.saturating_add(src.val_sum),
+                                ns,
+                                dst.comp_sum.saturating_add(src.comp_sum),
+                                dst.uncomp_sum.saturating_add(src.uncomp_sum),
                             );
-                            (dst.has_null, dst.null_invalid) =
-                                (dst.has_null | src.has_null, dst.null_invalid | src.null_invalid);
+                            (dst.has_null, dst.null_invalid) = (
+                                dst.has_null | src.has_null,
+                                dst.null_invalid | src.null_invalid | n_ovf,
+                            );
                             if ok.num_rows > 0
                                 && src.val_sum > 0
                                 && !(src.has_null
@@ -523,8 +555,14 @@ pub fn xray_parquet_directory(dir: &Path) -> io::Result<DatasetXray> {
         }
 
         fn merge(&mut self, other: Self) {
-            (self.file_bytes, self.rows, self.rgs) =
-                (self.file_bytes + other.file_bytes, self.rows + other.rows, self.rgs + other.rgs);
+            self.file_bytes = self.file_bytes.saturating_add(other.file_bytes);
+            if let Some(rsum) = self.rows.checked_add(other.rows) {
+                self.rows = rsum;
+            } else {
+                self.rows = u64::MAX;
+                self.had_corrupt_shard = true;
+            }
+            self.rgs = self.rgs.saturating_add(other.rgs);
             self.had_corrupt_shard |= other.had_corrupt_shard;
             self.part_keys.extend(other.part_keys);
             if self.created_by.is_none() {
@@ -551,6 +589,7 @@ pub fn xray_parquet_directory(dir: &Path) -> io::Result<DatasetXray> {
 
         fn inspect_and_absorb(
             &mut self,
+            root_dir: &Path,
             sp: &Path,
             need_samples: bool,
             tail: &mut Vec<u8>,
@@ -561,17 +600,20 @@ pub fn xray_parquet_directory(dir: &Path) -> io::Result<DatasetXray> {
                 }
                 None => inspect_parquet_shard(sp, need_samples, None, tail)?,
             };
-            self.absorb(sp, ins);
+            self.absorb(root_dir, sp, ins);
             Ok(())
         }
     }
 
     let mut acc = ShardFold::default();
     let mut tail0 = Vec::with_capacity(INITIAL_TAIL_PROBE);
+    let want_samples = crate::sketch::current_sample_cap() > 0;
     let mut rest_start = 0usize;
-    while rest_start < shards.len() && (acc.base_leaves.is_none() || acc.sample_rows.is_empty()) {
-        let need_samples = acc.sample_rows.is_empty();
-        acc.inspect_and_absorb(&shards[rest_start], need_samples, &mut tail0)?;
+    while rest_start < shards.len()
+        && (acc.base_leaves.is_none() || (want_samples && acc.sample_rows.is_empty()))
+    {
+        let need_samples = want_samples && acc.sample_rows.is_empty();
+        acc.inspect_and_absorb(dir, &shards[rest_start], need_samples, &mut tail0)?;
         rest_start += 1;
         if acc.base_leaves.is_some() && acc.shards_ok >= 16 {
             break;
@@ -579,17 +621,22 @@ pub fn xray_parquet_directory(dir: &Path) -> io::Result<DatasetXray> {
     }
 
     let rest = &shards[rest_start..];
-    let wide_shard = acc.base_leaves.as_ref().is_some_and(|c| c.len() > 256);
-    if rest.len() < 8 || wide_shard {
+    let wide_shard = acc.base_leaves.as_ref().is_some_and(|c| c.len() > 256)
+        || acc.max_footer_bytes > 256 * 1024;
+    let n_workers = if rest.len() < 8 || wide_shard {
+        1
+    } else {
+        crate::sys::effective_worker_threads(4, rest.len().div_ceil(4).max(1))
+    };
+    if n_workers <= 1 {
         for sp in rest {
-            let need_samples = acc.sample_rows.is_empty();
-            acc.inspect_and_absorb(sp, need_samples, &mut tail0)?;
+            let need_samples = want_samples && acc.sample_rows.is_empty();
+            acc.inspect_and_absorb(dir, sp, need_samples, &mut tail0)?;
         }
     } else {
         let seed_leaves = acc.base_leaves.clone();
         let seed_ncols = seed_leaves.as_ref().map_or(0, Vec::len);
-        let workers_need_samples = acc.sample_rows.is_empty();
-        let n_workers = crate::sys::effective_worker_threads(8, rest.len().div_ceil(4).max(1));
+        let workers_need_samples = want_samples && acc.sample_rows.is_empty();
         let chunk_sz = rest.len().div_ceil(n_workers);
         let run_slice =
             |slice: &[PathBuf], wl: Option<Vec<LeafColSchema>>| -> io::Result<ShardFold> {
@@ -601,6 +648,7 @@ pub fn xray_parquet_directory(dir: &Path) -> io::Result<DatasetXray> {
                 };
                 for sp in slice {
                     fold.inspect_and_absorb(
+                        dir,
                         sp,
                         workers_need_samples && fold.sample_rows.is_empty(),
                         &mut tbuf,
@@ -608,22 +656,14 @@ pub fn xray_parquet_directory(dir: &Path) -> io::Result<DatasetXray> {
                 }
                 Ok(fold)
             };
-        let scoped = std::thread::scope(|scope| {
-            let handles = rest
-                .chunks(chunk_sz)
-                .map(|slice| {
-                    let wl = seed_leaves.clone();
-                    std::thread::Builder::new()
-                        .stack_size(512 * 1024)
-                        .spawn_scoped(scope, move || run_slice(slice, wl))
-                })
-                .collect();
-            crate::tabular::collect_scoped(handles)
+        let scoped = crate::tabular::run_512k_pool(rest.chunks(chunk_sz), |slice| {
+            run_slice(slice, seed_leaves.clone())
         })?;
         match scoped {
             Some(outs) => outs.into_iter().for_each(|wo| acc.merge(wo)),
             None => rest.iter().try_for_each(|sp| {
-                acc.inspect_and_absorb(sp, acc.sample_rows.is_empty(), &mut tail0)
+                let need_samples = want_samples && acc.sample_rows.is_empty();
+                acc.inspect_and_absorb(dir, sp, need_samples, &mut tail0)
             })?,
         }
     }
@@ -636,7 +676,6 @@ pub fn xray_parquet_directory(dir: &Path) -> io::Result<DatasetXray> {
         ));
     }
 
-    release_large_footer_buf();
     let (cols, _total_comp, total_uncomp) = match acc.base_leaves {
         Some(bleaves) => finalize_parquet_columns(bleaves, acc.base_accs, acc.rows),
         None => (Vec::new(), 0, 0),
@@ -681,29 +720,39 @@ fn collect_parquet_shards(
             *cap_truncated = true;
             return Ok(());
         }
-        let p = ent.path();
-        let Ok(meta) = fs::symlink_metadata(&p) else { continue };
-        if is_symlink_or_reparse(&meta) {
+        let Ok(ft) = ent.file_type() else { continue };
+        if ft.is_symlink() {
             continue;
         }
-        if meta.is_dir() {
-            if ent.file_name().to_str().is_some_and(|s| s.starts_with('.')) {
+        #[cfg(windows)]
+        if ent.metadata().map_or(true, |m| crate::sys::is_symlink_or_reparse(&m)) {
+            continue;
+        }
+        let fname = ent.file_name();
+        let fs_str = fname.to_string_lossy();
+        if ft.is_dir() {
+            if fs_str.starts_with('.') || (fs_str.starts_with('_') && !fs_str.contains('=')) {
                 continue;
             }
-            let _ = collect_parquet_shards(&p, depth + 1, out, cap_truncated);
-        } else if meta.is_file()
-            && p.extension()
+            let _ = collect_parquet_shards(&ent.path(), depth + 1, out, cap_truncated);
+        } else if ft.is_file()
+            && !fs_str.starts_with('.')
+            && !fs_str.starts_with('_')
+            && Path::new(&fname)
+                .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("parquet") || e.eq_ignore_ascii_case("pq"))
         {
-            out.push(p);
+            out.push(ent.path());
         }
     }
     Ok(())
 }
 
 fn extract_hive_partitions(path: &Path) -> Vec<String> {
-    path.components()
+    let Some(parent) = path.parent() else { return Vec::new() };
+    parent
+        .components()
         .filter_map(|c| {
             let s = c.as_os_str().to_str()?;
             let (k, v) = s.split_once('=')?;
@@ -715,73 +764,107 @@ fn extract_hive_partitions(path: &Path) -> Vec<String> {
         .collect()
 }
 
-fn flatten_parquet_schema(elems: &[RawSchemaElem]) -> Vec<LeafColSchema> {
-    if elems.len() <= 1 {
-        return Vec::new();
+fn parse_parquet_schema_streaming(
+    b: &[u8],
+    cur: &mut usize,
+    cnt: usize,
+) -> Result<(Vec<LeafColSchema>, usize), &'static str> {
+    struct Frame {
+        rem: usize,
+        def_lv: u16,
+        rep_lv: u16,
+        saved_path_len: usize,
     }
-    let mut out = Vec::new();
-    let mut idx = 1usize;
-    let root_children = (elems[0].num_children.unwrap_or((elems.len() - 1) as i32).max(0) as usize)
-        .min(elems.len());
-    let mut path_stack = Vec::new();
-    for _ in 0..root_children {
-        if idx >= elems.len() {
-            break;
+    let root = parse_schema_elem_ref(b, cur, false)?;
+    if cnt == 1 {
+        return Ok((Vec::new(), 0));
+    }
+    let root_n = (root.num_children.unwrap_or((cnt - 1) as i32).max(0) as usize).min(cnt - 1);
+    let mut consumed = 1usize;
+    let mut frames = Vec::with_capacity(8);
+    frames.push(Frame { rem: root_n, def_lv: 0, rep_lv: 0, saved_path_len: 0 });
+    let mut path_buf = String::new();
+    let mut out = Vec::with_capacity(cnt.saturating_sub(1).min(512));
+    let mut total = 0usize;
+
+    while let Some(top) = frames.last_mut() {
+        if top.rem == 0 || consumed >= cnt {
+            let trim_len = top.saved_path_len;
+            frames.pop();
+            path_buf.truncate(trim_len);
+            continue;
         }
-        walk_schema_node(elems, &mut idx, &mut path_stack, 0, 0, &mut out, 0);
+        top.rem -= 1;
+        let (parent_def, parent_rep) = (top.def_lv, top.rep_lv);
+        let depth = frames.len() - 1;
+        let keep = out.len() < MAX_PROFILED_LEAVES;
+        let el = parse_schema_elem_ref(b, cur, keep)?;
+        consumed += 1;
+        let rep = el.repetition.unwrap_or(1);
+        let (def_lv, rep_lv) = (parent_def + u16::from(rep != 0), parent_rep + u16::from(rep == 2));
+        let prev_path_len = path_buf.len();
+        if keep {
+            if !path_buf.is_empty() {
+                path_buf.push('.');
+            }
+            path_buf.push_str(&String::from_utf8_lossy(el.name));
+        }
+        if let Some(nc) = el.num_children.filter(|&n| n > 0 && el.phys_type.is_none()) {
+            if depth >= 64 {
+                return Err("Parquet schema nesting exceeds 64 levels");
+            }
+            let child_cap = (nc as usize).min(cnt - consumed);
+            frames.push(Frame { rem: child_cap, def_lv, rep_lv, saved_path_len: prev_path_len });
+        } else {
+            total += 1;
+            if keep {
+                let (phys, tlen, sc) =
+                    (el.phys_type.unwrap_or(6), el.type_length.unwrap_or(0), el.scale.unwrap_or(0));
+                let disp = format_parquet_type(
+                    phys,
+                    tlen,
+                    el.converted_type,
+                    sc,
+                    el.precision.unwrap_or(0),
+                    el.logical_label.as_deref(),
+                );
+                out.push(LeafColSchema {
+                    path_dotted: clamp_parquet_path(&path_buf),
+                    phys_type: phys,
+                    type_length: tlen,
+                    nullable: def_lv > 0,
+                    max_def_level: def_lv,
+                    max_rep_level: rep_lv,
+                    display_type: disp,
+                    scale: sc,
+                    ts_utc: el.ts_utc.unwrap_or(true),
+                });
+                path_buf.truncate(prev_path_len);
+            }
+        }
     }
-    out
+    for _ in consumed..cnt {
+        let _ = parse_schema_elem_ref(b, cur, false)?;
+    }
+    Ok((out, total))
 }
 
-fn walk_schema_node(
-    elems: &[RawSchemaElem],
-    idx: &mut usize,
-    stack: &mut Vec<String>,
-    parent_def: u16,
-    parent_rep: u16,
-    out: &mut Vec<LeafColSchema>,
-    depth: usize,
-) {
-    if *idx >= elems.len() || depth > 24 || out.len() >= MAX_SCHEMA_ELEMS {
-        return;
-    }
-    let cur = &elems[*idx];
-    *idx += 1;
-    let rep = cur.repetition.unwrap_or(1);
-    let def_lv = parent_def + u16::from(rep != 0);
-    let rep_lv = parent_rep + u16::from(rep == 2);
-    stack.push(cur.name.clone());
+const MAX_PARQUET_PATH_BYTES: usize = 256;
 
-    if let Some(nc) = cur.num_children.filter(|&n| n > 0 && cur.phys_type.is_none()) {
-        let cap = (nc as usize).min(elems.len().saturating_sub(*idx));
-        for _ in 0..cap {
-            if *idx >= elems.len() {
-                break;
-            }
-            walk_schema_node(elems, idx, stack, def_lv, rep_lv, out, depth + 1);
-        }
-    } else {
-        let phys = cur.phys_type.unwrap_or(6);
-        let disp = format_parquet_type(
-            phys,
-            cur.type_length.unwrap_or(0),
-            cur.converted_type,
-            cur.scale.unwrap_or(0),
-            cur.precision.unwrap_or(0),
-            cur.logical_label.as_deref(),
-        );
-        out.push(LeafColSchema {
-            path_dotted: stack.join("."),
-            phys_type: phys,
-            type_length: cur.type_length.unwrap_or(0),
-            nullable: def_lv > 0,
-            max_def_level: def_lv,
-            max_rep_level: rep_lv,
-            display_type: disp,
-            scale: cur.scale.unwrap_or(0),
-        });
+fn clamp_parquet_path(s: &str) -> String {
+    if s.len() <= MAX_PARQUET_PATH_BYTES {
+        return s.to_owned();
     }
-    stack.pop();
+    let head_end = crate::sys::floor_char_boundary(s, 96);
+    let mut tail_start = s.len().saturating_sub(156);
+    while tail_start < s.len() && !s.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let mut out = String::with_capacity(head_end + 3 + (s.len() - tail_start));
+    out.push_str(&s[..head_end]);
+    out.push('…');
+    out.push_str(&s[tail_start..]);
+    out
 }
 
 const PHYS_NAMES: [&str; 8] =
@@ -842,9 +925,9 @@ fn finalize_parquet_columns(
     let (mut grand_comp, mut grand_uncomp) = (0u64, 0u64);
 
     for (leaf, ac) in leaves.into_iter().zip(accs) {
-        grand_comp += ac.comp_sum;
-        grand_uncomp += ac.uncomp_sum;
-        let has_exact_nulls = ac.has_null && !ac.null_invalid;
+        grand_comp = grand_comp.saturating_add(ac.comp_sum);
+        grand_uncomp = grand_uncomp.saturating_add(ac.uncomp_sum);
+        let has_exact_nulls = (ac.has_null || num_rows == 0) && !ac.null_invalid;
         let denom = ac.val_sum.max(num_rows);
         let null_pct = (has_exact_nulls && denom > 0)
             .then(|| ((ac.null_sum as f64 * 100.0) / (denom as f64)).min(100.0));
@@ -858,7 +941,7 @@ fn finalize_parquet_columns(
             codec: ac.codec_id.map(|c| codec_name(i32::from(c)).to_string()),
             null_count: has_exact_nulls.then_some(ac.null_sum),
             null_pct,
-            approx_distinct: ac.distinct_max,
+            approx_distinct: ac.distinct_max.map(|d| d.min(denom)),
             min_val,
             max_val,
             compressed_bytes: (ac.comp_sum > 0).then_some(ac.comp_sum),
@@ -870,14 +953,19 @@ fn finalize_parquet_columns(
 }
 
 fn merge_col_stat_acc(dst: &mut ColStatAcc, src: ColStatAcc, leaf: &LeafColSchema) {
-    dst.val_sum += src.val_sum;
-    dst.null_sum += src.null_sum;
+    dst.val_sum = dst.val_sum.saturating_add(src.val_sum);
+    if let Some(ns) = dst.null_sum.checked_add(src.null_sum) {
+        dst.null_sum = ns;
+    } else {
+        dst.null_sum = u64::MAX;
+        dst.null_invalid = true;
+    }
     dst.has_null |= src.has_null;
     dst.null_invalid |= src.null_invalid;
     dst.min.invalid |= src.min.invalid;
     dst.max.invalid |= src.max.invalid;
-    dst.comp_sum += src.comp_sum;
-    dst.uncomp_sum += src.uncomp_sum;
+    dst.comp_sum = dst.comp_sum.saturating_add(src.comp_sum);
+    dst.uncomp_sum = dst.uncomp_sum.saturating_add(src.uncomp_sum);
     if dst.codec_id.is_none() {
         dst.codec_id = src.codec_id;
     }
@@ -901,53 +989,89 @@ fn signed_be_i128(b: &[u8]) -> i128 {
 }
 
 fn compare_stat_bytes(leaf: &LeafColSchema, a: &[u8], b: &[u8]) -> Ordering {
-    match leaf.phys_type {
-        1 if a.len() == 4 && b.len() == 4 => {
-            if leaf.display_type.starts_with("uint") {
+    let uint = leaf.display_type.starts_with("uint");
+    match (leaf.phys_type, a.len(), b.len()) {
+        (1, 4, 4) => {
+            if uint {
                 le_u32(a, 0).cmp(&le_u32(b, 0))
             } else {
                 le_i32(a, 0).cmp(&le_i32(b, 0))
             }
         }
-        2 if a.len() == 8 && b.len() == 8 => {
-            if leaf.display_type.starts_with("uint") {
+        (2, 8, 8) => {
+            if uint {
                 le_u64(a, 0).cmp(&le_u64(b, 0))
             } else {
                 le_i64(a, 0).cmp(&le_i64(b, 0))
             }
         }
-        3 if a.len() == 12 && b.len() == 12 => {
-            (le_i32(a, 8), le_u64(a, 0)).cmp(&(le_i32(b, 8), le_u64(b, 0)))
+        (3, 12, 12) => (le_i32(a, 8), le_u64(a, 0)).cmp(&(le_i32(b, 8), le_u64(b, 0))),
+        (4, 4, 4) => f32::from_bits(le_u32(a, 0)).total_cmp(&f32::from_bits(le_u32(b, 0))),
+        (5, 8, 8) => f64::from_bits(le_u64(a, 0)).total_cmp(&f64::from_bits(le_u64(b, 0))),
+        (7, 2, 2) if leaf.display_type == "float16" => {
+            f16_to_f32(le_u16(a, 0)).total_cmp(&f16_to_f32(le_u16(b, 0)))
         }
-        4 if a.len() == 4 && b.len() == 4 => f32::from_le_bytes(a.try_into().unwrap())
-            .total_cmp(&f32::from_le_bytes(b.try_into().unwrap())),
-        5 if a.len() == 8 && b.len() == 8 => f64::from_le_bytes(a.try_into().unwrap())
-            .total_cmp(&f64::from_le_bytes(b.try_into().unwrap())),
-        6 | 7 if leaf.display_type.starts_with("decimal(") && a.len() <= 16 && b.len() <= 16 => {
-            signed_be_i128(a).cmp(&signed_be_i128(b))
+        (6 | 7, 1.., 1..) if leaf.display_type.starts_with("decimal(") => {
+            compare_signed_be_bytes(a, b)
         }
         _ => a.cmp(b),
     }
 }
 
-fn format_scaled_decimal(val: i128, scale: i32) -> String {
-    if scale <= 0 {
-        let neg_sc = scale.unsigned_abs().min(38);
-        return if neg_sc == 0 || val == 0 {
-            val.to_string()
-        } else {
-            format!("{val}{}", "0".repeat(neg_sc as usize))
-        };
+fn compare_signed_be_bytes(a: &[u8], b: &[u8]) -> core::cmp::Ordering {
+    let (neg_a, neg_b) = ((a[0] & 0x80) != 0, (b[0] & 0x80) != 0);
+    if neg_a != neg_b {
+        return neg_b.cmp(&neg_a);
     }
-    let sc = scale.min(38) as u32;
-    let sign = if val < 0 { "-" } else { "" };
-    let abs = val.unsigned_abs();
-    let pow = 10u128.pow(sc);
-    format!("{sign}.{frac:0w$}", frac = abs % pow, w = sc as usize).replacen(
-        '.',
-        &format!("{}.", abs / pow),
-        1,
-    )
+    let pad = if neg_a { 0xFF } else { 0x00 };
+    let len = a.len().max(b.len());
+    for i in 0..len {
+        let ba = if i < len - a.len() { pad } else { a[i - (len - a.len())] };
+        let bb = if i < len - b.len() { pad } else { b[i - (len - b.len())] };
+        if ba != bb {
+            return ba.cmp(&bb);
+        }
+    }
+    core::cmp::Ordering::Equal
+}
+
+fn format_parquet_decimal_be(b: &[u8], scale: i32) -> String {
+    if b.len() <= 16 {
+        format_scaled_decimal(signed_be_i128(b), scale)
+    } else if b.len() <= 32 {
+        let fill = if (b[0] & 0x80) != 0 { 0xFF } else { 0x00 };
+        let mut buf32 = [fill; 32];
+        buf32[32 - b.len()..].copy_from_slice(b);
+        crate::arrow_ipc::format_decimal256(&buf32, scale, true)
+    } else {
+        hex_preview(b, 16)
+    }
+}
+
+fn format_int96_ts(b: &[u8]) -> Option<String> {
+    (b.len() == 12).then_some(())?;
+    let (nanos, days) = (le_u64(b, 0), i64::from(le_i32(b, 8)).checked_sub(2_440_588)?);
+    let total_secs = days.checked_mul(86_400)?.checked_add((nanos / 1_000_000_000) as i64)?;
+    let base = format_epoch_ts(total_secs, 1, false);
+    let sub_ns = nanos % 1_000_000_000;
+    Some(if sub_ns == 0 {
+        format!("{base}Z")
+    } else if sub_ns.is_multiple_of(1_000_000) {
+        format!("{base}.{:03}Z", sub_ns / 1_000_000)
+    } else {
+        format!("{base}.{:06}Z", sub_ns / 1_000)
+    })
+}
+
+fn format_uuid_bytes(b: &[u8]) -> String {
+    let mut s = String::with_capacity(36);
+    for (i, &v) in b[..16].iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            s.push('-');
+        }
+        let _ = write!(s, "{v:02x}");
+    }
+    s
 }
 
 fn format_parquet_stat_value(leaf: &LeafColSchema, b: &[u8]) -> Option<String> {
@@ -963,68 +1087,57 @@ fn format_parquet_stat_value_ex(
     if b.is_empty() && leaf.phys_type != 6 {
         return None;
     }
+    let dt = leaf.display_type.as_str();
     Some(match leaf.phys_type {
         0 => (b.first().copied().unwrap_or(0) != 0).to_string(),
+        1 if b.len() == 4 && dt.starts_with("uint") => le_u32(b, 0).to_string(),
         1 if b.len() == 4 => {
-            if leaf.display_type.starts_with("uint") {
-                le_u32(b, 0).to_string()
-            } else {
-                let v = le_i32(b, 0);
-                if leaf.display_type == "date32" {
-                    format_epoch_days(i64::from(v))
-                } else if leaf.display_type.starts_with("decimal(") {
-                    format_scaled_decimal(i128::from(v), leaf.scale)
-                } else {
-                    v.to_string()
-                }
+            let v = le_i32(b, 0);
+            match dt {
+                "date32" => format_epoch_days(i64::from(v)),
+                "time32_ms" => format_time_hms_ms(i64::from(v), 1_000),
+                "time32_s" => format_time_hms_ms(i64::from(v), 1),
+                s if s.starts_with("decimal(") => format_scaled_decimal(i128::from(v), leaf.scale),
+                _ => v.to_string(),
             }
         }
+        2 if b.len() == 8 && dt.starts_with("uint") => le_u64(b, 0).to_string(),
         2 if b.len() == 8 => {
-            if leaf.display_type.starts_with("uint") {
-                le_u64(b, 0).to_string()
-            } else {
-                let v = le_i64(b, 0);
-                if leaf.display_type.starts_with("timestamp_ms") {
-                    format_epoch_ms(v)
-                } else if leaf.display_type.starts_with("timestamp_us") {
-                    format_epoch_ms(v.div_euclid(1_000))
-                } else if leaf.display_type.starts_with("timestamp_ns") {
-                    format_epoch_ms(v.div_euclid(1_000_000))
-                } else if leaf.display_type.starts_with("decimal(") {
-                    format_scaled_decimal(i128::from(v), leaf.scale)
-                } else {
-                    v.to_string()
-                }
+            let v = le_i64(b, 0);
+            match dt {
+                "timestamp_ms" => format_epoch_ts(v, 1_000, leaf.ts_utc),
+                "timestamp_us" => format_epoch_ts(v, 1_000_000, leaf.ts_utc),
+                "timestamp_ns" => format_epoch_ts(v, 1_000_000_000, leaf.ts_utc),
+                "time64_us" => format_time_hms_ms(v, 1_000_000),
+                "time64_ns" => format_time_hms_ms(v, 1_000_000_000),
+                s if s.starts_with("decimal(") => format_scaled_decimal(i128::from(v), leaf.scale),
+                _ => v.to_string(),
             }
         }
-        4 if b.len() == 4 => format!("{:.6}", f32::from_le_bytes(b.try_into().unwrap())),
-        5 if b.len() == 8 => format!("{:.6}", f64::from_le_bytes(b.try_into().unwrap())),
-        6 | 7 => {
-            if leaf.display_type.starts_with("decimal(") && b.len() <= 16 && !capped {
-                format_scaled_decimal(signed_be_i128(b), leaf.scale)
-            } else {
-                let utf8_opt = match core::str::from_utf8(b) {
-                    Ok(s) => Some(s),
-                    Err(e) if capped && e.error_len().is_none() => {
-                        core::str::from_utf8(&b[..e.valid_up_to()]).ok()
-                    }
-                    Err(_) => None,
-                };
-                if let Some(s) = utf8_opt {
-                    if !capped {
-                        clamp_cell_str(s, 44)
-                    } else {
-                        let head: String = sanitize_tty_str(s, true).chars().take(30).collect();
-                        match orig_len {
-                            Some(ol) => format!("{head}…[{ol}B]"),
-                            None => format!("{head}…"),
-                        }
-                    }
-                } else {
-                    hex_preview(b, 16)
-                }
-            }
+        3 if b.len() == 12 => format_int96_ts(b).unwrap_or_else(|| hex_preview(b, 12)),
+        4 if b.len() == 4 => format_clean_f32(f32::from_le_bytes(b.try_into().unwrap())),
+        5 if b.len() == 8 => format_clean_f64(f64::from_le_bytes(b.try_into().unwrap())),
+        6 | 7 if dt == "float16" && b.len() == 2 && !capped => {
+            format_clean_f32(f16_to_f32(u16::from_le_bytes([b[0], b[1]])))
         }
+        6 | 7 if dt == "uuid" && b.len() == 16 && !capped => format_uuid_bytes(b),
+        6 | 7 if dt.starts_with("decimal(") && !b.is_empty() && !capped => {
+            format_parquet_decimal_be(b, leaf.scale)
+        }
+        6 | 7
+            if (dt == "binary" || dt.starts_with("fixed_binary["))
+                && b.iter().any(|&c| c < 0x20 || c == 0x7f) =>
+        {
+            hex_preview(b, 16)
+        }
+        6 | 7 => match (core::str::from_utf8(trim_utf8_trunc(b, capped)).ok(), capped) {
+            (Some(s), false) => clamp_cell_str(s, 44),
+            (Some(s), true) => {
+                let head: String = sanitize_tty_str(s, true).chars().take(30).collect();
+                orig_len.map_or_else(|| format!("{head}…"), |ol| format!("{head}…[{ol}B]"))
+            }
+            (None, _) => hex_preview(b, 16),
+        },
         _ => hex_preview(b, 16),
     })
 }
@@ -1038,31 +1151,6 @@ fn hex_preview(b: &[u8], cap: usize) -> String {
         s.push('…');
     }
     s
-}
-
-fn format_epoch_days(days: i64) -> String {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    format!("{:04}-{m:02}-{d:02}", y + i64::from(m <= 2))
-}
-
-fn format_epoch_ms(ts_ms: i64) -> String {
-    let secs = ts_ms.div_euclid(1_000);
-    let sod = secs.rem_euclid(86_400);
-    format!(
-        "{}T{:02}:{:02}:{:02}Z",
-        format_epoch_days(secs.div_euclid(86_400)),
-        sod / 3600,
-        (sod % 3600) / 60,
-        sod % 60
-    )
 }
 
 // ============================================================================
@@ -1080,7 +1168,7 @@ fn decode_sample_rows(
     if num_rows == 0 || leaves.is_empty() || rg0_chunks.is_empty() {
         return Vec::new();
     }
-    let want_rows = (num_rows.min(3)) as usize;
+    let want_rows = usize::try_from(num_rows).unwrap_or(usize::MAX).min(current_sample_cap());
     let n_cols = leaves.len().min(MAX_SAMPLE_COLS);
     let per_col: Vec<Vec<String>> = leaves
         .iter()
@@ -1098,12 +1186,6 @@ fn decode_sample_rows(
     crate::sketch::transpose_col_samples(&per_col, want_rows, leaves.len())
 }
 
-fn pread_page_hdr(file: &fs::File, off: u64) -> Option<ParsedPageHdr> {
-    let mut b = [0u8; 96];
-    let got = pread_full(file, &mut b, off).ok()?;
-    parse_page_header(&b[..got]).ok()
-}
-
 fn decode_column_top_k(
     file: &fs::File,
     file_len: u64,
@@ -1115,72 +1197,128 @@ fn decode_column_top_k(
     if leaf.max_rep_level > 0 || want == 0 {
         return None;
     }
-    let dict_off = ch.dict_page_off.filter(|&o| o > 0).map(|o| o as u64);
-    let data_off = if let Some(doff) = ch.data_page_off.filter(|&o| o >= 4) {
-        doff as u64
-    } else {
-        let doff0 = dict_off.filter(|&o| o < file_len)?;
-        let ph0 = pread_page_hdr(file, doff0)?;
-        if ph0.page_type == 2 {
-            doff0
-                .checked_add(ph0.header_bytes as u64)?
-                .checked_add(ph0.compressed_size.max(0) as u64)?
-        } else {
-            doff0
-        }
-    };
+    let mut dict_off = ch.dict_page_off.filter(|&o| o >= 4).map(|o| o as u64);
+    let mut data_off = ch.data_page_off.filter(|&o| o >= 4).map(|o| o as u64).or(dict_off)?;
     if data_off >= file_len {
         return None;
     }
 
     let data_probe_cap = if ch.codec == 6 { 2 * 1024 * 1024 } else { MAX_PAGE_PROBE_BYTES };
-    let (ph, def_levels, payload_buf) = {
-        let (ph, data_raw_prefix) = pread_page_window(file, file_len, data_off, data_probe_cap)?;
-        if ph.page_type != 0 && ph.page_type != 3 {
+    let (mut ph, mut data_raw_prefix) =
+        pread_page_window(file, file_len, data_off, data_probe_cap)?;
+    let mut preloaded_dict: Option<(ParsedPageHdr, Vec<u8>)> = None;
+    if ph.page_type == 2 {
+        dict_off = Some(data_off);
+        data_off = data_off
+            .checked_add(ph.header_bytes as u64)?
+            .checked_add(u64::try_from(ph.compressed_size).ok()?)?;
+        if data_off >= file_len {
             return None;
         }
-        let page_n = (ph.num_values.max(0) as usize).min(want);
+        preloaded_dict = Some((ph, data_raw_prefix));
+        (ph, data_raw_prefix) = pread_page_window(file, file_len, data_off, data_probe_cap)?;
+    }
+    if ph.page_type != 0 && ph.page_type != 3 {
+        return None;
+    }
+
+    let (ph, def_levels, payload_owner, payload_range, expected_val_bytes, val_file_off) = {
+        let page_n = usize::try_from(ph.num_values).ok()?.min(want);
         if page_n == 0 {
             return Some(Vec::new());
         }
-        let uncomp_len = ph.uncompressed_size.max(0) as usize;
+        if ph.page_type == 3 && ph.v2_num_nulls >= ph.num_values {
+            return Some(vec!["NULL".into(); page_n]);
+        }
+        let page_compressed = ch.codec != 0 && (ph.page_type != 3 || ph.v2_is_compressed);
+        let full_page_enc = matches!(ph.encoding, 6 | 7) || (ph.encoding == 9 && page_compressed);
+        let decomp_cap = if full_page_enc { 2 * 1024 * 1024 } else { 64 * 1024 };
+        let full_comp = usize::try_from(ph.compressed_size).ok()?.min(2 * 1024 * 1024);
+        if full_page_enc && data_raw_prefix.len() < full_comp {
+            data_raw_prefix = pread_page_window(file, file_len, data_off, full_comp)?.1;
+        }
+        let uncomp_len = usize::try_from(ph.uncompressed_size).ok()?;
         if ph.page_type == 0 {
-            let mut decomp =
-                decompress_parquet_prefix(ch.codec, &data_raw_prefix, uncomp_len, 64 * 1024)?;
-            if leaf.max_def_level > 0 && decomp.len() >= 4 {
-                let def_b_v1 = le_u32(&decomp, 0) as usize;
-                if let Some(need) = def_b_v1.checked_add(16 * 1024)
-                    && 4usize.saturating_add(def_b_v1) > decomp.len()
-                    && need <= 1_572_864
+            let mut decomp = if ch.codec == 0 {
+                let mut raw = core::mem::take(&mut data_raw_prefix);
+                raw.truncate(uncomp_len);
+                raw
+            } else {
+                if ph.encoding == 9 && uncomp_len > 2 * 1024 * 1024 {
+                    return None;
+                }
+                decompress_parquet_prefix(ch.codec, &data_raw_prefix, uncomp_len, decomp_cap)?
+            };
+            if leaf.max_def_level > 0 {
+                let bw_v1 = (16 - leaf.max_def_level.leading_zeros()) as usize;
+                let (hdr_pad, def_b_v1) = match ph.v1_def_encoding {
+                    3 if decomp.len() >= 4 => (4usize, Some(le_u32(&decomp, 0) as usize)),
+                    4 => (
+                        0usize,
+                        usize::try_from(ph.num_values)
+                            .ok()
+                            .and_then(|n| n.checked_mul(bw_v1))
+                            .map(|bits| bits.div_ceil(8)),
+                    ),
+                    _ => (0, None),
+                };
+                if let Some(db) = def_b_v1
+                    && let Some(need) =
+                        hdr_pad.checked_add(db).and_then(|x| x.checked_add(decomp_cap))
+                    && hdr_pad.saturating_add(db) > decomp.len()
+                    && need <= 2 * 1024 * 1024
                 {
-                    drop(decomp);
-                    drop(data_raw_prefix);
-                    let (_, wider_comp) =
-                        pread_page_window(file, file_len, data_off, 2 * 1024 * 1024)?;
-                    decomp = decompress_parquet_prefix(ch.codec, &wider_comp, uncomp_len, need)?;
+                    if ch.codec == 0 {
+                        decomp =
+                            pread_page_window(file, file_len, data_off, need.min(full_comp))?.1;
+                        decomp.truncate(uncomp_len);
+                    } else {
+                        drop(decomp);
+                        if data_raw_prefix.len() < full_comp {
+                            data_raw_prefix =
+                                pread_page_window(file, file_len, data_off, full_comp)?.1;
+                        }
+                        decomp = decompress_parquet_prefix(
+                            ch.codec,
+                            &data_raw_prefix,
+                            uncomp_len,
+                            need,
+                        )?;
+                    }
                 }
             }
             let mut vpos = 0usize;
             let defs = if leaf.max_def_level > 0 {
-                let (end_pos, d) = decode_def_levels_v1(&decomp, leaf.max_def_level, page_n)?;
+                let (end_pos, d) = decode_def_levels_v1(
+                    &decomp,
+                    leaf.max_def_level,
+                    ph.v1_def_encoding,
+                    usize::try_from(ph.num_values).ok()?,
+                    page_n,
+                )?;
                 vpos = end_pos;
                 Some(d)
             } else {
                 None
             };
-            let tail = decomp.get(vpos..)?;
-            (ph, defs, tail[..tail.len().min(64 * 1024)].to_vec())
-        } else {
-            let rep_b = ph.rep_bytes.max(0) as usize;
-            let def_b = ph.def_bytes.max(0) as usize;
-            let lvl_bytes = rep_b.checked_add(def_b)?;
-            if lvl_bytes > 1_572_864 {
+            if vpos > decomp.len() || vpos > uncomp_len {
                 return None;
             }
-            let need_comp = lvl_bytes.saturating_add(data_probe_cap).min(2 * 1024 * 1024);
-            let raw_cow = if need_comp > data_raw_prefix.len()
-                && lvl_bytes.saturating_add(64 * 1024) > data_raw_prefix.len()
-            {
+            let end = vpos.saturating_add(decomp_cap).min(decomp.len());
+            let voff = (ch.codec == 0)
+                .then(|| data_off.checked_add((ph.header_bytes + vpos) as u64))
+                .flatten();
+            (ph, defs, decomp, vpos..end, uncomp_len - vpos, voff)
+        } else {
+            let rep_b = usize::try_from(ph.rep_bytes).ok()?;
+            let def_b = usize::try_from(ph.def_bytes).ok()?;
+            let lvl_bytes = rep_b.checked_add(def_b)?;
+            if lvl_bytes > 1_572_864 || lvl_bytes > uncomp_len {
+                return None;
+            }
+            let val_cap = if ph.encoding == 9 && !page_compressed { 0 } else { decomp_cap };
+            let need_comp = lvl_bytes.saturating_add(val_cap).min(full_comp);
+            let raw_cow = if data_raw_prefix.len() < need_comp {
                 drop(data_raw_prefix);
                 pread_page_window(file, file_len, data_off, need_comp)?.1
             } else {
@@ -1195,22 +1333,25 @@ fn decode_column_top_k(
             } else {
                 None
             };
-            let val_comp = &raw_cow[lvl_bytes..];
-            let decomp = if ph.v2_is_compressed && ch.codec != 0 {
-                decompress_parquet_prefix(
-                    ch.codec,
-                    val_comp,
-                    uncomp_len.saturating_sub(lvl_bytes),
-                    64 * 1024,
-                )?
+            let exp_vb = uncomp_len - lvl_bytes;
+            if page_compressed {
+                if ph.encoding == 9 && exp_vb > 2 * 1024 * 1024 {
+                    return None;
+                }
+                let decomp =
+                    decompress_parquet_prefix(ch.codec, &raw_cow[lvl_bytes..], exp_vb, decomp_cap)?;
+                let len = decomp.len();
+                (ph, defs, decomp, 0..len, exp_vb, None)
             } else {
-                val_comp[..val_comp.len().min(64 * 1024)].to_vec()
-            };
-            (ph, defs, decomp)
+                let end = lvl_bytes.saturating_add(decomp_cap).min(raw_cow.len());
+                let voff = data_off.checked_add((ph.header_bytes + lvl_bytes) as u64);
+                (ph, defs, raw_cow, lvl_bytes..end, exp_vb, voff)
+            }
         }
     };
+    let payload_buf = &payload_owner[payload_range];
 
-    let page_n = (ph.num_values.max(0) as usize).min(want);
+    let page_n = (ph.num_values as usize).min(want);
     let present_def = u32::from(leaf.max_def_level);
     let non_null_want = match &def_levels {
         Some(defs) => defs.iter().filter(|&&d| d == present_def).count(),
@@ -1225,35 +1366,68 @@ fn decode_column_top_k(
         let indices =
             decode_parquet_rle(&payload_buf[1..], payload_buf[0] as usize, non_null_want)?;
         let max_idx = indices.iter().copied().max().unwrap_or(0) as usize;
-        let dph = pread_page_hdr(file, doff).filter(|p| p.page_type == 2)?;
-        let (du, dc) = (dph.uncompressed_size.max(0) as usize, dph.compressed_size.max(0) as usize);
-        let want_du = fixed_phys_stride(leaf).map_or(du.min(2 * 1024 * 1024), |st| {
-            max_idx.saturating_add(1).saturating_mul(st).clamp(256, 2 * 1024 * 1024).min(du.max(1))
-        });
-        let want_dc = dc.min(if ch.codec == 6 {
-            2 * 1024 * 1024
-        } else {
-            want_du.saturating_add(64 * 1024).min(2 * 1024 * 1024)
-        });
-        let (_, dcomp) = pread_page_window(file, file_len, doff, want_dc)?;
+        let (dph, dcomp, du, want_du) =
+            resolve_dict_window(file, file_len, doff, ch.codec, leaf, max_idx, preloaded_dict)?;
         Some((
             decompress_parquet_prefix(ch.codec, &dcomp, du, want_du)?,
-            dph.num_values.max(0) as usize,
+            usize::try_from(dph.num_values).ok()?,
             indices,
         ))
     } else {
         None
     };
 
+    let dict_ref = dict_loaded.as_ref().map(|(b, n, ix)| (b.as_slice(), *n, ix.as_slice()));
     let non_null_vals = decode_data_payload(
+        (file, file_len, val_file_off, expected_val_bytes),
         leaf,
-        &payload_buf,
-        ph.encoding,
-        dict_loaded.as_ref().map(|(b, n, ix)| (b.as_slice(), *n, ix.as_slice())),
+        (payload_buf, ph.encoding, ph.page_type == 3),
+        dict_ref,
         non_null_want,
         hazards,
     )?;
     Some(interleave_null_samples(def_levels.as_deref(), present_def, non_null_vals))
+}
+
+fn resolve_dict_window(
+    file: &fs::File,
+    file_len: u64,
+    doff: u64,
+    codec: i32,
+    leaf: &LeafColSchema,
+    max_idx: usize,
+    preloaded: Option<(ParsedPageHdr, Vec<u8>)>,
+) -> Option<(ParsedPageHdr, Vec<u8>, usize, usize)> {
+    let (dph, mut dcomp) = match preloaded {
+        Some(p) => p,
+        None => pread_page_window(file, file_len, doff, 4096)?,
+    };
+    if dph.page_type != 2 {
+        return None;
+    }
+    let (du, dc) =
+        (usize::try_from(dph.uncompressed_size).ok()?, usize::try_from(dph.compressed_size).ok()?);
+    let want_du = fixed_phys_stride(leaf).map_or(du.min(2 * 1024 * 1024), |st| {
+        max_idx.saturating_add(1).saturating_mul(st).clamp(256, 2 * 1024 * 1024).min(du.max(1))
+    });
+    let cap_dc = if codec == 6 {
+        2 * 1024 * 1024
+    } else {
+        want_du.saturating_add(64 * 1024).min(2 * 1024 * 1024)
+    };
+    let avail = usize::try_from(file_len.saturating_sub(doff + dph.header_bytes as u64))
+        .unwrap_or(usize::MAX);
+    let want_dc = dc.min(cap_dc).min(avail);
+    if dcomp.len() < want_dc {
+        let already = dcomp.len();
+        dcomp.reserve_exact(want_dc - already);
+        dcomp.resize(want_dc, 0);
+        let got =
+            pread_full(file, &mut dcomp[already..], doff + (dph.header_bytes + already) as u64)
+                .ok()?;
+        dcomp.truncate(already + got);
+    }
+    Some((dph, dcomp, du, want_du))
 }
 
 #[inline]
@@ -1276,14 +1450,42 @@ fn pread_page_window(
     if page_off >= file_len {
         return None;
     }
-    let probe_cap = ((file_len - page_off).min((max_payload_bytes + 128) as u64)) as usize;
-    let mut buf = vec![0u8; probe_cap];
-    let got = pread_full(file, &mut buf, page_off).ok()?;
-    let slice = &buf[..got];
-    let ph = parse_page_header(slice).ok()?;
+    let mut stack = [0u8; 4096];
+    let first_len = ((file_len - page_off).min(stack.len() as u64)) as usize;
+    let got0 = pread_full(file, &mut stack[..first_len], page_off).ok()?;
+    let (ph, init_slice, heap_hdr) = match parse_page_header(&stack[..got0]) {
+        Ok(ph) => (ph, &stack[..got0], Vec::new()),
+        Err(_) if got0 == stack.len() => {
+            let wide_cap = ((file_len - page_off).min(32 * 1024)) as usize;
+            let mut hbuf = vec![0u8; wide_cap];
+            let g = pread_full(file, &mut hbuf, page_off).ok()?;
+            let ph = parse_page_header(&hbuf[..g]).ok()?;
+            hbuf.truncate(g);
+            (ph, &[][..], hbuf)
+        }
+        Err(_) => return None,
+    };
+    let src = if heap_hdr.is_empty() { init_slice } else { heap_hdr.as_slice() };
     let hb = ph.header_bytes;
-    let take = (ph.compressed_size.max(0) as usize).min(slice.len().saturating_sub(hb));
-    Some((ph, slice[hb..hb + take].to_vec()))
+    if hb > src.len() {
+        return None;
+    }
+    let avail_in_file =
+        usize::try_from(file_len.saturating_sub(page_off.saturating_add(hb as u64)))
+            .unwrap_or(usize::MAX);
+    let want = usize::try_from(ph.compressed_size.max(0))
+        .unwrap_or(usize::MAX)
+        .min(max_payload_bytes)
+        .min(avail_in_file);
+    let already = src.len() - hb;
+    if want <= already {
+        return Some((ph, src[hb..hb + want].to_vec()));
+    }
+    let mut out = vec![0u8; want];
+    out[..already].copy_from_slice(&src[hb..]);
+    let got_more = pread_full(file, &mut out[already..], page_off + (hb + already) as u64).ok()?;
+    out.truncate(already + got_more);
+    Some((ph, out))
 }
 
 fn interleave_null_samples(
@@ -1300,19 +1502,49 @@ fn interleave_null_samples(
         .collect()
 }
 
-fn decode_def_levels_v1(buf: &[u8], max_def: u16, want: usize) -> Option<(usize, Vec<u32>)> {
-    if want == 0 {
-        return Some((0, Vec::new()));
-    }
-    if buf.len() < 4 {
-        return None;
-    }
-    let end = 4usize.checked_add(le_u32(buf, 0) as usize)?;
-    if end > buf.len() {
-        return None;
-    }
+fn decode_def_levels_v1(
+    buf: &[u8],
+    max_def: u16,
+    def_encoding: i32,
+    num_values: usize,
+    want: usize,
+) -> Option<(usize, Vec<u32>)> {
     let bw = (16 - max_def.leading_zeros()) as usize;
-    Some((end, decode_parquet_rle(&buf[4..end], bw, want)?))
+    if bw == 0 {
+        return Some((0, vec![0; want]));
+    }
+    match def_encoding {
+        3 => {
+            if buf.len() < 4 {
+                return None;
+            }
+            let end = 4usize.checked_add(le_u32(buf, 0) as usize)?;
+            if end > buf.len() {
+                return None;
+            }
+            Some((end, decode_parquet_rle(&buf[4..end], bw, want)?))
+        }
+        4 => {
+            if bw > 32 || want > num_values {
+                return None;
+            }
+            let end = num_values.checked_mul(bw)?.div_ceil(8);
+            let pack = buf.get(..end)?;
+            let mask = if bw == 32 { u32::MAX as u64 } else { (1u64 << bw) - 1 };
+            let mut out = Vec::with_capacity(want);
+            for i in 0..want {
+                let bit_pos = i * bw;
+                let (byte_idx, bit_off) = (bit_pos / 8, bit_pos % 8);
+                let mut raw = 0u64;
+                for b_i in 0..8.min(pack.len().saturating_sub(byte_idx)) {
+                    raw |= u64::from(pack[byte_idx + b_i]) << (b_i * 8);
+                }
+                out.push(((raw >> bit_off) & mask) as u32);
+            }
+            Some((end, out))
+        }
+        _ => None,
+    }
 }
 
 /// Unified Parquet RLE / Bit-Packed hybrid decoder for both definition levels and dictionary indices.
@@ -1327,7 +1559,7 @@ fn decode_parquet_rle(buf: &[u8], bit_width: usize, want: usize) -> Option<Vec<u
     let mut out = Vec::with_capacity(want);
     let mask = if bit_width == 32 { u32::MAX as u64 } else { (1u64 << bit_width) - 1 };
     while out.len() < want && cur < buf.len() {
-        let hdr = read_uvarint(buf, &mut cur).ok()? as usize;
+        let hdr = usize::try_from(read_uvarint(buf, &mut cur).ok()?).ok()?;
         if (hdr & 1) == 0 {
             let run_len = hdr >> 1;
             let nbytes = bit_width.div_ceil(8);
@@ -1361,13 +1593,15 @@ fn decode_parquet_rle(buf: &[u8], bit_width: usize, want: usize) -> Option<Vec<u
             }
         }
     }
-    Some(out)
+    (out.len() == want).then_some(out)
 }
 
+type PageIo<'a> = (&'a fs::File, u64, Option<u64>, usize);
+
 fn decode_data_payload(
+    io_ctx: PageIo<'_>,
     leaf: &LeafColSchema,
-    payload: &[u8],
-    encoding: i32,
+    (payload, encoding, is_v2): (&[u8], i32, bool),
     dict: Option<(&[u8], usize, &[u32])>,
     want: usize,
     hazards: &mut Vec<DataHazard>,
@@ -1382,20 +1616,126 @@ fn decode_data_payload(
             let out: Vec<String> = indices
                 .iter()
                 .map(|&idx| {
-                    let idx = idx as usize;
-                    if idx >= n_dict {
-                        "…".into()
-                    } else {
-                        decode_single_dict_entry(leaf, dict_bytes, idx, hazards)
-                            .unwrap_or_else(|| "…".into())
-                    }
+                    ((idx as usize) < n_dict)
+                        .then(|| decode_single_dict_entry(leaf, dict_bytes, idx as usize, hazards))
+                        .flatten()
+                        .unwrap_or_else(|| "…".into())
                 })
                 .collect();
             (!out.is_empty()).then_some(out)
         }
         5 if matches!(leaf.phys_type, 1 | 2) => decode_delta_binary_packed(leaf, payload, want),
+        3 if leaf.phys_type == 0 => {
+            let pfx_len =
+                (payload.len() >= 4).then(|| usize::try_from(le_u32(payload, 0)).ok()).flatten();
+            let rle_slice = if is_v2 && pfx_len.and_then(|n| n.checked_add(4)) != Some(io_ctx.3) {
+                payload
+            } else {
+                let len = pfx_len?;
+                &payload[4..4usize.saturating_add(len).min(payload.len())]
+            };
+            let out: Vec<String> = decode_parquet_rle(rle_slice, 1, want)?
+                .into_iter()
+                .map(|b| (b != 0).to_string())
+                .collect();
+            (!out.is_empty()).then_some(out)
+        }
+        6 if leaf.phys_type == 6 => decode_delta_length_byte_array(leaf, payload, want, hazards),
+        7 if matches!(leaf.phys_type, 6 | 7) => {
+            decode_delta_byte_array(leaf, payload, want, hazards)
+        }
+        9 => decode_byte_stream_split(io_ctx, leaf, payload, want, hazards),
         _ => None,
     }
+}
+
+/// Decodes a `DELTA_BINARY_PACKED` integer stream from `payload[*cur..]`, returning the first
+/// `want` decoded `i64` values AND advancing `*cur` past all miniblocks in the stream.
+fn decode_delta_i64_stream(
+    payload: &[u8],
+    cur: &mut usize,
+    want: usize,
+    wrap_i32: bool,
+    advance_to_end: bool,
+) -> Option<Vec<i64>> {
+    let block_size = usize::try_from(read_uvarint(payload, cur).ok()?).ok()?;
+    let miniblocks = usize::try_from(read_uvarint(payload, cur).ok()?).ok()?;
+    let total_count = usize::try_from(read_uvarint(payload, cur).ok()?).ok()?;
+    let first_val = read_i64_zz(payload, cur).ok()?;
+    if block_size == 0
+        || block_size > 1_048_576
+        || miniblocks == 0
+        || miniblocks > 1024
+        || !block_size.is_multiple_of(miniblocks)
+        || !(block_size / miniblocks).is_multiple_of(8)
+    {
+        return None;
+    }
+    let target = want.min(total_count);
+    let mut out = Vec::with_capacity(target);
+    if total_count == 0 {
+        return Some(out);
+    }
+    let mut acc = if wrap_i32 { i64::from(first_val as i32) } else { first_val };
+    if target > 0 {
+        out.push(acc);
+    }
+    let vals_per_mb = block_size / miniblocks;
+    let mut decoded_total = 1usize;
+    while decoded_total < total_count && (advance_to_end || out.len() < target) {
+        let min_delta = read_i64_zz(payload, cur).ok()?;
+        let bws = payload.get(*cur..cur.checked_add(miniblocks)?)?;
+        *cur += miniblocks;
+        for &bw_u8 in bws {
+            if decoded_total >= total_count || (!advance_to_end && out.len() >= target) {
+                break;
+            }
+            let bw = bw_u8 as usize;
+            if bw > 64 {
+                return None;
+            }
+            let mb_bytes = vals_per_mb.checked_mul(bw)? / 8;
+            let mb_slice = payload.get(*cur..cur.checked_add(mb_bytes)?)?;
+            *cur += mb_bytes;
+            if out.len() < target {
+                for i in 0..vals_per_mb {
+                    if decoded_total >= total_count {
+                        break;
+                    }
+                    if out.len() >= target {
+                        decoded_total = decoded_total.saturating_add(vals_per_mb - i);
+                        break;
+                    }
+                    let delta_u: u64 = if bw == 0 {
+                        0
+                    } else if bw == 64 {
+                        le_u64(mb_slice, i * 8)
+                    } else {
+                        let (byte_idx, bit_off) = ((i * bw) / 8, (i * bw) % 8);
+                        let mut raw = 0u128;
+                        for b_i in 0..9.min(mb_slice.len().saturating_sub(byte_idx)) {
+                            raw |= u128::from(mb_slice[byte_idx + b_i]) << (b_i * 8);
+                        }
+                        ((raw >> bit_off) as u64) & ((1u64 << bw) - 1)
+                    };
+                    acc = if wrap_i32 {
+                        i64::from(
+                            (acc as i32)
+                                .wrapping_add(min_delta as i32)
+                                .wrapping_add(delta_u as i32),
+                        )
+                    } else {
+                        acc.wrapping_add(min_delta).wrapping_add(delta_u as i64)
+                    };
+                    out.push(acc);
+                    decoded_total += 1;
+                }
+            } else {
+                decoded_total = decoded_total.saturating_add(vals_per_mb);
+            }
+        }
+    }
+    Some(out)
 }
 
 fn decode_delta_binary_packed(
@@ -1404,77 +1744,176 @@ fn decode_delta_binary_packed(
     want: usize,
 ) -> Option<Vec<String>> {
     let mut cur = 0usize;
-    let block_size = read_uvarint(payload, &mut cur).ok()? as usize;
-    let miniblocks = read_uvarint(payload, &mut cur).ok()? as usize;
-    let total_count = read_uvarint(payload, &mut cur).ok()? as usize;
-    let first_val = read_i64_zz(payload, &mut cur).ok()?;
-    if block_size == 0
-        || miniblocks == 0
-        || !block_size.is_multiple_of(miniblocks)
-        || !(block_size / miniblocks).is_multiple_of(8)
-    {
-        return None;
-    }
-    let target = want.min(total_count);
-    if target == 0 {
-        return Some(Vec::new());
-    }
-    let fmt_val = |v: i64| -> String {
-        if leaf.phys_type == 1 {
-            let v32 = v as i32;
-            format_parquet_stat_value(leaf, &v32.to_le_bytes()).unwrap_or_else(|| v32.to_string())
-        } else {
-            format_parquet_stat_value(leaf, &v.to_le_bytes()).unwrap_or_else(|| v.to_string())
-        }
-    };
-    let mut out = Vec::with_capacity(target);
-    let mut acc = if leaf.phys_type == 1 { i64::from(first_val as i32) } else { first_val };
-    out.push(fmt_val(acc));
+    let vals = decode_delta_i64_stream(payload, &mut cur, want, leaf.phys_type == 1, false)?;
+    let out: Vec<String> = vals
+        .into_iter()
+        .map(|v| {
+            if leaf.phys_type == 1 {
+                let v32 = v as i32;
+                format_parquet_stat_value(leaf, &v32.to_le_bytes())
+                    .unwrap_or_else(|| v32.to_string())
+            } else {
+                format_parquet_stat_value(leaf, &v.to_le_bytes()).unwrap_or_else(|| v.to_string())
+            }
+        })
+        .collect();
+    (!out.is_empty()).then_some(out)
+}
 
-    let vals_per_mb = block_size / miniblocks;
-    while out.len() < target && cur < payload.len() {
-        let min_delta = read_i64_zz(payload, &mut cur).ok()?;
-        let bws = payload.get(cur..cur.checked_add(miniblocks)?)?;
-        cur += miniblocks;
-        for &bw_u8 in bws {
-            if out.len() >= target {
-                break;
-            }
-            let bw = bw_u8 as usize;
-            if bw > 64 {
-                return None;
-            }
-            let mb_bytes = vals_per_mb.checked_mul(bw)? / 8;
-            let mb_slice = payload.get(cur..cur.checked_add(mb_bytes)?)?;
-            cur += mb_bytes;
-            for i in 0..vals_per_mb {
-                if out.len() >= target {
-                    break;
-                }
-                let delta_u: u64 = if bw == 0 {
-                    0
-                } else if bw == 64 {
-                    le_u64(mb_slice, i * 8)
-                } else {
-                    let (byte_idx, bit_off) = ((i * bw) / 8, (i * bw) % 8);
-                    let mut raw = 0u128;
-                    for b_i in 0..9.min(mb_slice.len().saturating_sub(byte_idx)) {
-                        raw |= u128::from(mb_slice[byte_idx + b_i]) << (b_i * 8);
-                    }
-                    ((raw >> bit_off) as u64) & ((1u64 << bw) - 1)
-                };
-                acc = if leaf.phys_type == 1 {
-                    i64::from(
-                        (acc as i32).wrapping_add(min_delta as i32).wrapping_add(delta_u as i32),
-                    )
-                } else {
-                    acc.wrapping_add(min_delta).wrapping_add(delta_u as i64)
-                };
-                out.push(fmt_val(acc));
-            }
+fn format_raw_byte_cell(
+    leaf: &LeafColSchema,
+    val_b: &[u8],
+    hazards: &mut Vec<DataHazard>,
+) -> String {
+    if val_b.len() >= 4096
+        && !hazards.iter().any(|h| h.code == "WIDE_CELL_TRAP" && h.location == leaf.path_dotted)
+    {
+        hazards.push(DataHazard::warn(
+            "WIDE_CELL_TRAP",
+            leaf.path_dotted.clone(),
+            format!(
+                "wide binary/string cell ({} bytes) — exclude or slice column in queries",
+                val_b.len()
+            ),
+        ));
+    }
+    if leaf.phys_type == 7 {
+        return format_parquet_stat_value(leaf, val_b).unwrap_or_else(|| hex_preview(val_b, 12));
+    }
+    let is_raw_bin = leaf.display_type == "binary";
+    if leaf.display_type.starts_with("decimal(") && !val_b.is_empty() {
+        format_parquet_decimal_be(val_b, leaf.scale)
+    } else if is_raw_bin && val_b.iter().any(|&c| c < 0x20 || c == 0x7f) {
+        hex_preview(val_b, 12)
+    } else if let Ok(s) = core::str::from_utf8(val_b) {
+        if !is_raw_bin
+            && memchr::memchr(0, val_b).is_some()
+            && !hazards.iter().any(|h| h.code == "EMBEDDED_NUL")
+        {
+            hazards.push(DataHazard::warn(
+                "EMBEDDED_NUL",
+                leaf.path_dotted.clone(),
+                "embedded NUL byte (`0x00`) inside string column",
+            ));
         }
+        clamp_cell_str(s, 40)
+    } else {
+        hex_preview(val_b, 12)
+    }
+}
+
+fn decode_delta_length_byte_array(
+    leaf: &LeafColSchema,
+    payload: &[u8],
+    want: usize,
+    hazards: &mut Vec<DataHazard>,
+) -> Option<Vec<String>> {
+    let mut cur = 0usize;
+    let lens = decode_delta_i64_stream(payload, &mut cur, want, true, true)?;
+    let mut out = Vec::with_capacity(lens.len());
+    for l in lens {
+        let len = usize::try_from(l).ok()?;
+        let s = payload.get(cur..cur.checked_add(len)?)?;
+        cur += len;
+        out.push(format_raw_byte_cell(leaf, s, hazards));
     }
     (!out.is_empty()).then_some(out)
+}
+
+fn decode_delta_byte_array(
+    leaf: &LeafColSchema,
+    payload: &[u8],
+    want: usize,
+    hazards: &mut Vec<DataHazard>,
+) -> Option<Vec<String>> {
+    let mut cur = 0usize;
+    let pfx_lens = decode_delta_i64_stream(payload, &mut cur, want, true, true)?;
+    let sfx_lens = decode_delta_i64_stream(payload, &mut cur, want, true, true)?;
+    let n = pfx_lens.len().min(sfx_lens.len());
+    let mut prev = Vec::new();
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let pl = usize::try_from(pfx_lens[i]).ok()?;
+        let sl = usize::try_from(sfx_lens[i]).ok()?;
+        if pl > prev.len() {
+            return None;
+        }
+        let sfx = payload.get(cur..cur.checked_add(sl)?)?;
+        cur += sl;
+        prev.truncate(pl);
+        prev.extend_from_slice(sfx);
+        out.push(format_raw_byte_cell(leaf, &prev, hazards));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn decode_byte_stream_split(
+    (file, file_len, val_file_off, expected_val_bytes): PageIo<'_>,
+    leaf: &LeafColSchema,
+    payload: &[u8],
+    want: usize,
+    hazards: &mut Vec<DataHazard>,
+) -> Option<Vec<String>> {
+    let w = fixed_phys_stride(leaf)?;
+    if w == 0 || expected_val_bytes < w || !expected_val_bytes.is_multiple_of(w) {
+        return None;
+    }
+    let in_mem = payload.len() == expected_val_bytes;
+    let voff = val_file_off
+        .filter(|&v| v.checked_add(expected_val_bytes as u64).is_some_and(|e| e <= file_len));
+    if !in_mem && voff.is_none() {
+        return None;
+    }
+    if w > 1024 {
+        if w >= 4096
+            && !hazards.iter().any(|h| h.code == "WIDE_CELL_TRAP" && h.location == leaf.path_dotted)
+        {
+            hazards.push(DataHazard::warn(
+                "WIDE_CELL_TRAP",
+                leaf.path_dotted.clone(),
+                format!("wide binary/string cell ({w} bytes) — exclude or slice column in queries"),
+            ));
+        }
+        return None;
+    }
+    let stride = expected_val_bytes / w;
+    let n = want.min(stride);
+    if n == 0 {
+        return None;
+    }
+    let mut plain = vec![0u8; n * w];
+    if in_mem {
+        for r in 0..n {
+            for b in 0..w {
+                plain[r * w + b] = payload[b * stride + r];
+            }
+        }
+    } else if let Some(vo) = voff {
+        if expected_val_bytes <= 64 * 1024 {
+            let mut whole = vec![0u8; expected_val_bytes];
+            if pread_full(file, &mut whole, vo).ok()? < expected_val_bytes {
+                return None;
+            }
+            for r in 0..n {
+                for b in 0..w {
+                    plain[r * w + b] = whole[b * stride + r];
+                }
+            }
+        } else {
+            let mut sbuf = vec![0u8; n];
+            for b in 0..w {
+                let soff = vo.checked_add((b * stride) as u64)?;
+                if pread_full(file, &mut sbuf, soff).ok()? < n {
+                    return None;
+                }
+                for r in 0..n {
+                    plain[r * w + b] = sbuf[r];
+                }
+            }
+        }
+    }
+    let v = decode_plain_values(leaf, &plain, n, hazards);
+    (!v.is_empty()).then_some(v)
 }
 
 fn decode_single_dict_entry(
@@ -1532,58 +1971,30 @@ fn decode_plain_values(
                 let Some(s) = buf.get(cur..cur + w) else { break };
                 cur += w;
                 out.push(match leaf.phys_type {
-                    3 => hex_preview(s, 12),
-                    4 => format!("{:.4}", f32::from_le_bytes(s.try_into().unwrap())),
-                    5 => format!("{:.4}", f64::from_le_bytes(s.try_into().unwrap())),
+                    3 => format_int96_ts(s).unwrap_or_else(|| hex_preview(s, 12)),
+                    4 => format_clean_f32(f32::from_le_bytes(s.try_into().unwrap())),
+                    5 => format_clean_f64(f64::from_le_bytes(s.try_into().unwrap())),
                     _ => format_parquet_stat_value(leaf, s).unwrap_or_else(|| {
                         if w == 4 { le_i32(s, 0).to_string() } else { le_i64(s, 0).to_string() }
                     }),
                 });
             }
-            6 | 7 => {
-                let val_b = if leaf.phys_type == 6 {
-                    if cur + 4 > buf.len() {
-                        break;
-                    }
-                    let len = le_u32(buf, cur) as usize;
-                    let Some(s) = (cur + 4).checked_add(len).and_then(|e| buf.get(cur + 4..e))
-                    else {
-                        break;
-                    };
-                    cur += 4 + len;
-                    if len >= 4096
-                        && !hazards
-                            .iter()
-                            .any(|h| h.code == "WIDE_CELL_TRAP" && h.location == leaf.path_dotted)
-                    {
-                        hazards.push(DataHazard::warn("WIDE_CELL_TRAP", leaf.path_dotted.clone(), format!("wide binary/string cell ({len} bytes) — exclude or slice column in queries")));
-                    }
-                    s
-                } else {
-                    let fl = leaf.type_length.max(1) as usize;
-                    let Some(s) = cur.checked_add(fl).and_then(|e| buf.get(cur..e)) else { break };
-                    cur += fl;
-                    out.push(
-                        format_parquet_stat_value(leaf, s).unwrap_or_else(|| hex_preview(s, 12)),
-                    );
-                    continue;
-                };
-                if leaf.display_type.starts_with("decimal(") && val_b.len() <= 16 {
-                    out.push(format_scaled_decimal(signed_be_i128(val_b), leaf.scale));
-                } else if let Ok(s) = core::str::from_utf8(val_b) {
-                    if memchr::memchr(0, val_b).is_some()
-                        && !hazards.iter().any(|h| h.code == "EMBEDDED_NUL")
-                    {
-                        hazards.push(DataHazard::warn(
-                            "EMBEDDED_NUL",
-                            leaf.path_dotted.clone(),
-                            "embedded NUL byte (`0x00`) inside string column",
-                        ));
-                    }
-                    out.push(clamp_cell_str(s, 40));
-                } else {
-                    out.push(hex_preview(val_b, 12));
+            6 => {
+                if cur + 4 > buf.len() {
+                    break;
                 }
+                let len = le_u32(buf, cur) as usize;
+                let Some(s) = (cur + 4).checked_add(len).and_then(|e| buf.get(cur + 4..e)) else {
+                    break;
+                };
+                cur += 4 + len;
+                out.push(format_raw_byte_cell(leaf, s, hazards));
+            }
+            7 => {
+                let fl = leaf.type_length.max(1) as usize;
+                let Some(s) = cur.checked_add(fl).and_then(|e| buf.get(cur..e)) else { break };
+                cur += fl;
+                out.push(format_raw_byte_cell(leaf, s, hazards));
             }
             _ => break,
         }
@@ -1619,68 +2030,54 @@ fn decompress_parquet_prefix(
     match codec {
         0 => Some(comp_prefix[..comp_prefix.len().min(cap)].to_vec()),
         1 => decompress_snappy_prefix(comp_prefix, cap),
-        2 => read_stream_capped(GzDecoder::new(comp_prefix), cap),
-        6 => read_stream_capped(ruzstd::decoding::StreamingDecoder::new(comp_prefix).ok()?, cap),
+        2 => read_stream_capped(MultiGzDecoder::new(comp_prefix), cap),
+        5 => decompress_hadoop_lz4_prefix(comp_prefix, cap),
+        6 => {
+            let mut out = Vec::new();
+            decompress_zstd_into(comp_prefix, &mut out, cap, true)?;
+            Some(out)
+        }
         7 => decompress_lz4_raw_prefix(comp_prefix, cap),
         _ => None,
     }
 }
 
-fn read_lz4_ext(src: &[u8], cur: &mut usize, mut len: usize) -> Result<usize, usize> {
-    loop {
-        let Some(&ext) = src.get(*cur) else { return Err(len) };
-        *cur += 1;
-        len = len.checked_add(ext as usize).ok_or(0usize)?;
-        if ext != 255 {
-            return Ok(len);
+fn decompress_hadoop_lz4_prefix(src: &[u8], max_out: usize) -> Option<Vec<u8>> {
+    if src.len() >= 4 {
+        let magic = le_u32(src, 0);
+        if magic == 0x184d_2204 || (magic & 0xffff_fff0) == 0x184d_2a50 {
+            let mut out = Vec::new();
+            decompress_lz4_frame_into(src, &mut out, max_out)?;
+            return Some(out);
         }
     }
-}
-
-fn decompress_lz4_raw_prefix(src: &[u8], max_out: usize) -> Option<Vec<u8>> {
-    if max_out == 0 {
-        return Some(Vec::new());
-    }
-    let (mut out, mut cur) = (Vec::with_capacity(max_out.min(64 * 1024)), 0usize);
-    while cur < src.len() && out.len() < max_out {
-        let token = src[cur];
-        cur += 1;
-        let lit_len = match token >> 4 {
-            15 => match read_lz4_ext(src, &mut cur, 15) {
-                Ok(n) => n,
-                Err(0) => return None,
-                Err(_) => return (!out.is_empty()).then_some(out),
-            },
-            n => n as usize,
-        };
-        let avail_lit = src.len().saturating_sub(cur).min(lit_len);
-        out.extend_from_slice(&src[cur..cur + avail_lit.min(max_out - out.len())]);
-        cur += avail_lit;
-        if avail_lit < lit_len
-            || out.len() >= max_out
-            || cur.checked_add(2).is_none_or(|e| e > src.len())
-        {
+    let mut cur = 0usize;
+    let mut out = Vec::with_capacity(max_out.min(64 * 1024));
+    while cur.checked_add(8).is_some_and(|e| e <= src.len()) && out.len() < max_out {
+        let chunk_uncomp = u32::from_be_bytes(src[cur..cur + 4].try_into().ok()?) as usize;
+        if chunk_uncomp == 0 || chunk_uncomp > 64 * 1024 * 1024 {
             break;
         }
-        let offset = u16::from_le_bytes([src[cur], src[cur + 1]]) as usize;
-        cur += 2;
-        if offset == 0 || offset > out.len() {
-            return (!out.is_empty()).then_some(out);
+        cur += 4;
+        let mut produced = 0usize;
+        while produced < chunk_uncomp && out.len() < max_out && cur + 4 <= src.len() {
+            let block_comp = u32::from_be_bytes(src[cur..cur + 4].try_into().ok()?) as usize;
+            cur += 4;
+            if block_comp == 0 || block_comp > 64 * 1024 * 1024 {
+                return (!out.is_empty()).then_some(out);
+            }
+            let take_src = src.len().saturating_sub(cur).min(block_comp);
+            let want_here = (chunk_uncomp - produced).min(max_out - out.len());
+            let blk = decompress_lz4_raw_prefix(&src[cur..cur + take_src], want_here)?;
+            produced += blk.len();
+            out.extend_from_slice(&blk);
+            cur += take_src;
+            if take_src < block_comp {
+                return (!out.is_empty()).then_some(out);
+            }
         }
-        let match_len = match token & 0x0f {
-            15 => match read_lz4_ext(src, &mut cur, 19) {
-                Ok(n) => n,
-                Err(0) => return None,
-                Err(partial) => {
-                    let _ = snappy_copy(&mut out, offset, partial, max_out);
-                    return (!out.is_empty()).then_some(out);
-                }
-            },
-            n => (n as usize) + 4,
-        };
-        snappy_copy(&mut out, offset, match_len, max_out)?;
     }
-    (!out.is_empty()).then_some(out)
+    if !out.is_empty() { Some(out) } else { decompress_lz4_raw_prefix(src, max_out) }
 }
 
 fn decompress_snappy_prefix(src: &[u8], max_out: usize) -> Option<Vec<u8>> {
@@ -1718,52 +2115,31 @@ fn decompress_snappy_prefix(src: &[u8], max_out: usize) -> Option<Vec<u8>> {
                 }
             }
             mode => {
-                let (copy_len, offset) = match mode {
-                    1 => {
-                        let Some(&lo_b) = src.get(cur) else { break };
-                        cur += 1;
-                        (
-                            (((tag >> 2) & 0x07) as usize) + 4,
-                            (((tag >> 5) as usize) << 8) | (lo_b as usize),
-                        )
+                let (copy_len, offset) = if mode == 1 {
+                    let Some(&lo_b) = src.get(cur) else { break };
+                    cur += 1;
+                    (
+                        (((tag >> 2) & 0x07) as usize) + 4,
+                        (((tag >> 5) as usize) << 8) | (lo_b as usize),
+                    )
+                } else {
+                    let w = if mode == 2 { 2 } else { 4 };
+                    if cur + w > src.len() {
+                        break;
                     }
-                    2 => {
-                        if cur + 2 > src.len() {
-                            break;
-                        }
-                        let off = u16::from_le_bytes([src[cur], src[cur + 1]]) as usize;
-                        cur += 2;
-                        (((tag >> 2) as usize) + 1, off)
-                    }
-                    _ => {
-                        if cur + 4 > src.len() {
-                            break;
-                        }
-                        let off = le_u32(src, cur) as usize;
-                        cur += 4;
-                        (((tag >> 2) as usize) + 1, off)
-                    }
+                    let off =
+                        if w == 2 { le_u16(src, cur) as usize } else { le_u32(src, cur) as usize };
+                    cur += w;
+                    (((tag >> 2) as usize) + 1, off)
                 };
                 if offset == 0 || offset > out.len() {
                     return (!out.is_empty()).then_some(out);
                 }
-                snappy_copy(&mut out, offset, copy_len, cap)?;
+                lz_copy_within(&mut out, offset, copy_len, cap)?;
             }
         }
     }
     (!out.is_empty()).then_some(out)
-}
-
-fn snappy_copy(out: &mut Vec<u8>, offset: usize, len: usize, cap: usize) -> Option<()> {
-    let len = len.min(cap.saturating_sub(out.len()));
-    if offset == 0 || offset > out.len() {
-        return None;
-    }
-    let start = out.len() - offset;
-    for i in 0..len {
-        out.push(out[start + i]);
-    }
-    Some(())
 }
 
 // ============================================================================
@@ -1776,7 +2152,9 @@ struct ParsedPageHdr {
     uncompressed_size: i32,
     compressed_size: i32,
     num_values: i32,
+    v2_num_nulls: i32,
     encoding: i32,
+    v1_def_encoding: i32,
     def_bytes: i32,
     rep_bytes: i32,
     v2_is_compressed: bool,
@@ -1785,7 +2163,8 @@ struct ParsedPageHdr {
 
 fn parse_page_header(b: &[u8]) -> Result<ParsedPageHdr, &'static str> {
     let (mut cur, mut mask) = (0usize, 0u8);
-    let mut out = ParsedPageHdr { v2_is_compressed: true, ..Default::default() };
+    let mut out =
+        ParsedPageHdr { v1_def_encoding: 3, v2_is_compressed: true, ..Default::default() };
     walk_struct(b, &mut cur, |fid, tc, cur| {
         match (fid, tc) {
             (1, 5) => (out.page_type, mask) = (read_i32_zz(b, cur)?, mask | 1),
@@ -1796,7 +2175,9 @@ fn parse_page_header(b: &[u8]) -> Result<ParsedPageHdr, &'static str> {
                 walk_struct(b, cur, |sf, st, cur| {
                     match (v2, sf, st) {
                         (_, 1, 5) => out.num_values = read_i32_zz(b, cur)?,
+                        (true, 2, 5) => out.v2_num_nulls = read_i32_zz(b, cur)?,
                         (false, 2, 5) | (true, 4, 5) => out.encoding = read_i32_zz(b, cur)?,
+                        (false, 3, 5) if fid == 5 => out.v1_def_encoding = read_i32_zz(b, cur)?,
                         (true, 5, 5) => out.def_bytes = read_i32_zz(b, cur)?,
                         (true, 6, 5) => out.rep_bytes = read_i32_zz(b, cur)?,
                         (true, 7, 1 | 2) => out.v2_is_compressed = st == 1,
@@ -1809,11 +2190,70 @@ fn parse_page_header(b: &[u8]) -> Result<ParsedPageHdr, &'static str> {
         }
         Ok(())
     })?;
-    if mask != 7 || out.uncompressed_size < 0 || out.compressed_size < 0 {
+    if mask != 7
+        || out.uncompressed_size < 0
+        || out.compressed_size < 0
+        || out.num_values < 0
+        || out.v2_num_nulls < 0
+        || out.def_bytes < 0
+        || out.rep_bytes < 0
+    {
         return Err("incomplete or negative Parquet PageHeader");
     }
     out.header_bytes = cur;
     Ok(out)
+}
+
+fn read_path_in_schema(
+    b: &[u8],
+    cur: &mut usize,
+    seen: &mut bool,
+    mut out: Option<&mut String>,
+) -> Result<(), &'static str> {
+    if core::mem::replace(seen, true) {
+        return Err("duplicate path_in_schema");
+    }
+    let (cnt, pet) = read_list_header(b, cur)?;
+    if pet != 8 || cnt > 64 {
+        return Err("invalid path_in_schema");
+    }
+    for seg_i in 0..cnt {
+        if let Some(s) = out.as_deref_mut() {
+            if seg_i > 0 {
+                s.push('.');
+            }
+            s.push_str(&String::from_utf8_lossy(read_binary_capped(b, cur, 256)?));
+        } else {
+            let _ = read_binary(b, cur)?;
+        }
+    }
+    if let Some(s) = out.filter(|s| s.len() > MAX_PARQUET_PATH_BYTES) {
+        *s = clamp_parquet_path(s);
+    }
+    Ok(())
+}
+
+fn scan_fresh_leaves(
+    b: &[u8],
+    leaves: &[LeafColSchema],
+    orig_leaf_count: usize,
+    rg_pos: Option<(&mut usize, usize)>,
+) -> Result<(Vec<ColStatAcc>, Vec<Option<Rg0SampleChunk>>), &'static str> {
+    let mut accs = vec![ColStatAcc::default(); leaves.len()];
+    let mut rg0_chunks = vec![None; leaves.len().min(MAX_SAMPLE_COLS)];
+    if let Some((cur, cnt)) = rg_pos {
+        RgScanCtx {
+            was_pruned: leaves.len() != orig_leaf_count,
+            col_map: None,
+            present_in_shard: None,
+            leaves,
+            leaf_by_path: None,
+            accs: &mut accs,
+            rg0_chunks: &mut rg0_chunks,
+        }
+        .stream_inline_rgs(b, cur, cnt)?;
+    }
+    Ok((accs, rg0_chunks))
 }
 
 fn validate_and_skip_row_group(b: &[u8], cur: &mut usize) -> Result<(), &'static str> {
@@ -1836,20 +2276,11 @@ fn validate_and_skip_row_group(b: &[u8], cur: &mut usize) -> Result<(), &'static
                 }
                 let mut seen_path = false;
                 walk_struct(b, cur, |mf, mt, cur| {
-                    if mf != 3 || mt != 9 {
-                        return skip_value(b, cur, mt, 0);
+                    if mf == 3 && mt == 9 {
+                        read_path_in_schema(b, cur, &mut seen_path, None)
+                    } else {
+                        skip_value(b, cur, mt, 0)
                     }
-                    if core::mem::replace(&mut seen_path, true) {
-                        return Err("duplicate path_in_schema");
-                    }
-                    let (pcnt, pet) = read_list_header(b, cur)?;
-                    if pet != 8 || pcnt > 32 {
-                        return Err("invalid path_in_schema");
-                    }
-                    for _ in 0..pcnt {
-                        let _ = read_binary(b, cur)?;
-                    }
-                    Ok(())
                 })
             })?;
         }
@@ -1863,11 +2294,14 @@ fn parse_and_aggregate_footer_into(
     in_place: Option<(&[LeafColSchema], &mut [ColStatAcc])>,
 ) -> Result<(StreamingFooterSummary, usize, bool, bool), &'static str> {
     let (mut cur, mut prev_fid) = (0usize, 0i16);
-    let mut schema_elems: Vec<RawSchemaElem> = Vec::new();
+    let mut parsed_schema: Option<(Vec<LeafColSchema>, usize)> = None;
     let (mut seen_schema, mut seen_row_groups) = (false, false);
     let (mut num_rows, mut row_group_count) = (0u64, 0usize);
     let mut created_by: Option<String> = None;
     let mut rg_list_pos: Option<(usize, usize)> = None;
+    type InlineFooterState =
+        (Vec<LeafColSchema>, usize, Vec<ColStatAcc>, Vec<Option<Rg0SampleChunk>>);
+    let mut inline_state: Option<InlineFooterState> = None;
 
     while let Some((fid, tcode)) = read_field_header(b, &mut cur, &mut prev_fid)? {
         match (fid, tcode) {
@@ -1877,15 +2311,18 @@ fn parse_and_aggregate_footer_into(
                 }
                 seen_schema = true;
                 let (cnt, et) = read_list_header(b, &mut cur)?;
-                if et != 12 || cnt > MAX_SCHEMA_ELEMS {
+                if et != 12 || cnt == 0 || cnt > MAX_SCHEMA_ELEMS {
                     return Err("invalid or oversized schema list");
                 }
-                schema_elems.reserve(cnt.min(512));
-                for _ in 0..cnt {
-                    schema_elems.push(parse_schema_elem(b, &mut cur)?);
-                }
+                parsed_schema = Some(parse_parquet_schema_streaming(b, &mut cur, cnt)?);
             }
-            (3, 6) => num_rows = read_i64_zz(b, &mut cur)?.max(0) as u64,
+            (3, 6) => {
+                let raw_rows = read_i64_zz(b, &mut cur)?;
+                if raw_rows < 0 {
+                    return Err("negative num_rows in FileMetaData");
+                }
+                num_rows = raw_rows as u64;
+            }
             (4, 9) => {
                 if seen_row_groups {
                     return Err("duplicate row_groups in FileMetaData");
@@ -1896,9 +2333,17 @@ fn parse_and_aggregate_footer_into(
                     return Err("invalid row_groups list");
                 }
                 row_group_count = cnt;
-                rg_list_pos = Some((cur, cnt));
-                for _ in 0..cnt {
-                    validate_and_skip_row_group(b, &mut cur)?;
+                if in_place.is_none()
+                    && let Some((leaves, orig_leaf_count)) = parsed_schema.take()
+                {
+                    let (accs, rg0_chunks) =
+                        scan_fresh_leaves(b, &leaves, orig_leaf_count, Some((&mut cur, cnt)))?;
+                    inline_state = Some((leaves, orig_leaf_count, accs, rg0_chunks));
+                } else {
+                    rg_list_pos = Some((cur, cnt));
+                    for _ in 0..cnt {
+                        validate_and_skip_row_group(b, &mut cur)?;
+                    }
                 }
             }
             (6, 8) => {
@@ -1909,53 +2354,77 @@ fn parse_and_aggregate_footer_into(
             _ => skip_value(b, &mut cur, tcode, 0)?,
         }
     }
+    if !seen_schema || !seen_row_groups {
+        return Err("incomplete FileMetaData: missing schema or row_groups");
+    }
 
-    let mut leaves = flatten_parquet_schema(&schema_elems);
-    drop(schema_elems);
-    let orig_leaf_count = leaves.len();
+    if let Some((leaves, orig_leaf_count, mut accs, rg0_chunks)) = inline_state {
+        finish_rg_null_checks(&mut accs, None, num_rows, row_group_count);
+        return Ok((
+            StreamingFooterSummary {
+                leaves,
+                accs,
+                num_rows,
+                row_group_count,
+                created_by,
+                rg0_chunks,
+            },
+            orig_leaf_count,
+            false,
+            false,
+        ));
+    }
+
+    let (mut leaves, orig_leaf_count) =
+        parsed_schema.ok_or("incomplete FileMetaData: missing schema or row_groups")?;
 
     if let Some((bleaves, baccs)) = in_place {
         let exact = schemas_match_exact(bleaves, &leaves);
         let sig_differs = schemas_sig_differ(bleaves, &leaves, orig_leaf_count);
-        let leaf_by_path: HashMap<&str, usize> =
-            bleaves.iter().enumerate().map(|(i, lf)| (lf.path_dotted.as_str(), i)).collect();
+        let mut lazy_map: Option<HashMap<&str, usize>> = None;
+        let build_map = || -> HashMap<&str, usize> {
+            bleaves.iter().enumerate().map(|(i, lf)| (lf.path_dotted.as_str(), i)).collect()
+        };
         let type_compat = exact
-            || (!decode_samples
-                && leaves.iter().all(|o| {
-                    leaf_by_path.get(o.path_dotted.as_str()).is_none_or(|&bi| {
-                        bleaves[bi].phys_type == o.phys_type
-                            && bleaves[bi].display_type == o.display_type
-                            && bleaves[bi].scale == o.scale
-                    })
-                }));
+            || (!decode_samples && {
+                let m = lazy_map.get_or_insert_with(build_map);
+                leaves.iter().all(|o| {
+                    m.get(o.path_dotted.as_str()).is_none_or(|&bi| leaf_type_eq(&bleaves[bi], o))
+                })
+            });
         if type_compat {
             let mut present = vec![true; if exact { 0 } else { bleaves.len() }];
             let col_map: Option<Vec<Option<usize>>> = (!exact).then(|| {
+                let m = lazy_map.get_or_insert_with(build_map);
                 present.fill(false);
                 leaves
                     .iter()
                     .map(|o| {
-                        let m = leaf_by_path.get(o.path_dotted.as_str()).copied();
-                        if let Some(bi) = m {
+                        let found = m.get(o.path_dotted.as_str()).copied();
+                        if let Some(bi) = found {
                             present[bi] = true;
                         }
-                        m
+                        found
                     })
                     .collect()
             });
             drop(leaves);
             let mut rg0_chunks =
                 vec![None; if exact { bleaves.len().min(MAX_SAMPLE_COLS) } else { 0 }];
-            RgScanCtx {
-                was_pruned: !exact,
-                col_map: col_map.as_deref(),
-                present_in_shard: (!exact).then_some(present.as_slice()),
-                leaves: bleaves,
-                leaf_by_path: &leaf_by_path,
-                accs: baccs,
-                rg0_chunks: &mut rg0_chunks,
+            let present_ref = (!exact).then_some(present.as_slice());
+            if let Some((mut rg_cur, rg_cnt)) = rg_list_pos {
+                RgScanCtx {
+                    was_pruned: !exact,
+                    col_map: col_map.as_deref(),
+                    present_in_shard: present_ref,
+                    leaves: bleaves,
+                    leaf_by_path: lazy_map,
+                    accs: baccs,
+                    rg0_chunks: &mut rg0_chunks,
+                }
+                .stream_inline_rgs(b, &mut rg_cur, rg_cnt)?;
             }
-            .stream_all(b, rg_list_pos, num_rows, row_group_count)?;
+            finish_rg_null_checks(baccs, present_ref, num_rows, row_group_count);
             return Ok((
                 StreamingFooterSummary {
                     leaves: Vec::new(),
@@ -1971,28 +2440,16 @@ fn parse_and_aggregate_footer_into(
             ));
         }
         if leaves.len() > bleaves.len() {
-            leaves.retain(|l| leaf_by_path.contains_key(l.path_dotted.as_str()));
+            let m = lazy_map.get_or_insert_with(build_map);
+            leaves.retain(|l| m.contains_key(l.path_dotted.as_str()));
             leaves.shrink_to_fit();
         }
     }
 
-    let was_pruned = leaves.len() != orig_leaf_count;
-    let leaf_by_path: HashMap<&str, usize> =
-        leaves.iter().enumerate().map(|(i, lf)| (lf.path_dotted.as_str(), i)).collect();
-
-    let mut accs: Vec<ColStatAcc> = vec![ColStatAcc::default(); leaves.len()];
-    let mut rg0_chunks: Vec<Option<Rg0SampleChunk>> = vec![None; leaves.len().min(MAX_SAMPLE_COLS)];
-    RgScanCtx {
-        was_pruned,
-        col_map: None,
-        present_in_shard: None,
-        leaves: &leaves,
-        leaf_by_path: &leaf_by_path,
-        accs: &mut accs,
-        rg0_chunks: &mut rg0_chunks,
-    }
-    .stream_all(b, rg_list_pos, num_rows, row_group_count)?;
-
+    let mut rg_cur = rg_list_pos.map_or(0, |(p, _)| p);
+    let rg_arg = rg_list_pos.map(|(_, c)| (&mut rg_cur, c));
+    let (mut accs, rg0_chunks) = scan_fresh_leaves(b, &leaves, orig_leaf_count, rg_arg)?;
+    finish_rg_null_checks(&mut accs, None, num_rows, row_group_count);
     Ok((
         StreamingFooterSummary { leaves, accs, num_rows, row_group_count, created_by, rg0_chunks },
         orig_leaf_count,
@@ -2001,74 +2458,91 @@ fn parse_and_aggregate_footer_into(
     ))
 }
 
+#[inline]
+fn mark_missing_stat(ac: &mut ColStatAcc, present: Option<&[bool]>, li: usize) {
+    ac.null_invalid = true;
+    if present.is_none_or(|p| p[li]) {
+        (ac.min.invalid, ac.max.invalid) = (true, true);
+    }
+}
+
+fn finish_rg_null_checks(
+    accs: &mut [ColStatAcc],
+    present_in_shard: Option<&[bool]>,
+    num_rows: u64,
+    row_group_count: usize,
+) {
+    if num_rows > 0 {
+        if let Some(pres) = present_in_shard {
+            for (li, _) in pres.iter().enumerate().filter(|(_, p)| !**p) {
+                accs[li].null_invalid = true;
+            }
+        }
+        if row_group_count == 0 {
+            for (li, ac) in accs.iter_mut().enumerate() {
+                mark_missing_stat(ac, present_in_shard, li);
+            }
+        }
+    }
+}
+
 struct RgScanCtx<'a> {
     was_pruned: bool,
     col_map: Option<&'a [Option<usize>]>,
     present_in_shard: Option<&'a [bool]>,
     leaves: &'a [LeafColSchema],
-    leaf_by_path: &'a HashMap<&'a str, usize>,
+    leaf_by_path: Option<HashMap<&'a str, usize>>,
     accs: &'a mut [ColStatAcc],
     rg0_chunks: &'a mut [Option<Rg0SampleChunk>],
 }
 
 impl RgScanCtx<'_> {
-    fn stream_all(
+    fn stream_inline_rgs(
         &mut self,
         b: &[u8],
-        rg_list_pos: Option<(usize, usize)>,
-        num_rows: u64,
-        row_group_count: usize,
+        rg_cur: &mut usize,
+        rg_cnt: usize,
     ) -> Result<(), &'static str> {
         let mut cand = vec![None; self.rg0_chunks.len()];
-        let mut seen_in_rg = vec![false; self.leaves.len()];
+        let mut seen_stamp = vec![0u32; self.leaves.len()];
+        let mut seen_count = vec![0u32; self.leaves.len()];
+        let mut touched = Vec::with_capacity(self.leaves.len().min(256));
         let (mut sample_rg_found, mut path_scratch) = (false, String::with_capacity(64));
+        let mut nonempty_rgs = 0u32;
 
-        if let Some((mut rg_cur, rg_cnt)) = rg_list_pos {
-            for _ in 0..rg_cnt {
-                if !sample_rg_found {
-                    cand.fill(None);
-                }
-                seen_in_rg.fill(false);
-                let capture = !sample_rg_found && !self.rg0_chunks.is_empty();
-                let rg_rows = self.stream_row_group(
-                    b,
-                    &mut rg_cur,
-                    capture,
-                    &mut cand,
-                    &mut seen_in_rg,
-                    &mut path_scratch,
-                )?;
-                if !sample_rg_found && rg_rows > 0 {
-                    self.rg0_chunks.copy_from_slice(&cand);
-                    sample_rg_found = true;
-                }
-                if rg_rows > 0 {
-                    for (li, &seen) in seen_in_rg.iter().enumerate() {
-                        if !seen {
-                            self.accs[li].null_invalid = true;
-                            if self.present_in_shard.is_none_or(|p| p[li]) {
-                                (self.accs[li].min.invalid, self.accs[li].max.invalid) =
-                                    (true, true);
-                            }
-                        }
-                    }
+        for rg_i in 0..rg_cnt {
+            if !sample_rg_found {
+                cand.fill(None);
+            }
+            touched.clear();
+            let rg_id = (rg_i as u32).wrapping_add(1);
+            if rg_id == 0 {
+                seen_stamp.fill(0);
+            }
+            let capture = !sample_rg_found && !self.rg0_chunks.is_empty();
+            let rg_rows = self.stream_row_group(
+                b,
+                rg_cur,
+                capture,
+                &mut cand,
+                (&mut seen_stamp, &mut touched, rg_id.max(1)),
+                &mut path_scratch,
+            )?;
+            if !sample_rg_found && rg_rows > 0 {
+                self.rg0_chunks.copy_from_slice(&cand);
+                sample_rg_found = true;
+            }
+            if rg_rows > 0 {
+                nonempty_rgs = nonempty_rgs.saturating_add(1);
+                for &li in &touched {
+                    seen_count[li] = seen_count[li].saturating_add(1);
                 }
             }
         }
-        if num_rows > 0 {
-            if let Some(pres) = self.present_in_shard {
-                for (li, &is_pres) in pres.iter().enumerate() {
-                    if !is_pres {
-                        self.accs[li].null_invalid = true;
-                    }
-                }
-            }
-            if row_group_count == 0 {
-                for (li, ac) in self.accs.iter_mut().enumerate() {
-                    ac.null_invalid = true;
-                    if self.present_in_shard.is_none_or(|p| p[li]) {
-                        (ac.min.invalid, ac.max.invalid) = (true, true);
-                    }
+        if nonempty_rgs > 0 {
+            for (li, &cnt) in seen_count.iter().enumerate() {
+                if cnt < nonempty_rgs {
+                    mark_missing_stat(&mut self.accs[li], self.present_in_shard, li);
                 }
             }
         }
@@ -2081,13 +2555,20 @@ impl RgScanCtx<'_> {
         cur: &mut usize,
         capture_samples: bool,
         cand: &mut [Option<Rg0SampleChunk>],
-        seen_in_rg: &mut [bool],
+        rg_seen: (&mut [u32], &mut Vec<usize>, u32),
         path_scratch: &mut String,
     ) -> Result<u64, &'static str> {
         let mut rg_rows = 0u64;
+        let mut seen_cols = false;
         walk_struct(b, cur, |fid, tc, cur| {
             if fid == 1 && tc == 9 {
-                let (cnt, _) = read_list_header(b, cur)?;
+                if core::mem::replace(&mut seen_cols, true) {
+                    return Err("duplicate columns list in RowGroup");
+                }
+                let (cnt, et) = read_list_header(b, cur)?;
+                if et != 12 || cnt > MAX_SCHEMA_ELEMS {
+                    return Err("invalid column chunk list");
+                }
                 for c_pos in 0..cnt {
                     self.stream_col_chunk(
                         b,
@@ -2095,12 +2576,16 @@ impl RgScanCtx<'_> {
                         c_pos,
                         capture_samples,
                         cand,
-                        seen_in_rg,
+                        (&mut *rg_seen.0, &mut *rg_seen.1, rg_seen.2),
                         path_scratch,
                     )?;
                 }
             } else if fid == 3 && tc == 6 {
-                rg_rows = read_i64_zz(b, cur)?.max(0) as u64;
+                let raw_rgr = read_i64_zz(b, cur)?;
+                if raw_rgr < 0 {
+                    return Err("negative num_rows in RowGroup");
+                }
+                rg_rows = raw_rgr as u64;
             } else {
                 skip_value(b, cur, tc, 0)?;
             }
@@ -2117,34 +2602,35 @@ impl RgScanCtx<'_> {
         c_pos: usize,
         capture_samples: bool,
         cand: &mut [Option<Rg0SampleChunk>],
-        seen_in_rg: &mut [bool],
+        rg_seen: (&mut [u32], &mut Vec<usize>, u32),
         path_scratch: &mut String,
     ) -> Result<(), &'static str> {
-        let (mut codec, mut chunk_num_values) = (0i32, 0u64);
+        let (mut codec, mut chunk_num_values, mut ext_file) = (0i32, 0u64, false);
         let (mut total_uncompressed, mut total_compressed) = (0i64, 0i64);
         let (mut data_page_off, mut dict_page_off, mut st) = (None, None, StatSlices::default());
         path_scratch.clear();
 
         walk_struct(b, cur, |fid, tc, cur| {
+            if fid == 1 && tc == 8 {
+                ext_file = !read_binary_capped(b, cur, 1)?.is_empty();
+                return Ok(());
+            }
             if fid != 3 || tc != 12 {
                 return skip_value(b, cur, tc, 0);
             }
+            let mut seen_path = false;
             walk_struct(b, cur, |mf, mt, cur| {
                 match (mf, mt) {
                     (1, 5) => drop(read_i32_zz(b, cur)?),
-                    (3, 9) => {
-                        let (cnt, _) = read_list_header(b, cur)?;
-                        for seg_i in 0..cnt {
-                            if seg_i > 0 {
-                                path_scratch.push('.');
-                            }
-                            path_scratch.push_str(&String::from_utf8_lossy(read_binary_capped(
-                                b, cur, 256,
-                            )?));
-                        }
-                    }
+                    (3, 9) => read_path_in_schema(b, cur, &mut seen_path, Some(path_scratch))?,
                     (4, 5) => codec = read_i32_zz(b, cur)?,
-                    (5, 6) => chunk_num_values = read_i64_zz(b, cur)?.max(0) as u64,
+                    (5, 6) => {
+                        let raw_nv = read_i64_zz(b, cur)?;
+                        if raw_nv < 0 {
+                            return Err("negative num_values in ColumnMetaData");
+                        }
+                        chunk_num_values = raw_nv as u64;
+                    }
                     (6, 6) => total_uncompressed = read_i64_zz(b, cur)?,
                     (7, 6) => total_compressed = read_i64_zz(b, cur)?,
                     (9, 6) => data_page_off = Some(read_i64_zz(b, cur)?),
@@ -2167,10 +2653,19 @@ impl RgScanCtx<'_> {
         {
             Some(c_pos)
         } else {
-            self.leaf_by_path.get(path_scratch.as_str()).copied()
+            let leaves = self.leaves;
+            self.leaf_by_path
+                .get_or_insert_with(|| {
+                    leaves.iter().enumerate().map(|(i, lf)| (lf.path_dotted.as_str(), i)).collect()
+                })
+                .get(path_scratch.as_str())
+                .copied()
         };
         let Some(li) = target_idx else { return Ok(()) };
-        seen_in_rg[li] = true;
+        if rg_seen.0[li] != rg_seen.2 {
+            rg_seen.0[li] = rg_seen.2;
+            rg_seen.1.push(li);
+        }
         let leaf = &self.leaves[li];
         if leaf.display_type.starts_with("uint") {
             if !st.has_v2_min {
@@ -2180,16 +2675,29 @@ impl RgScanCtx<'_> {
                 st.max_slice = None;
             }
         }
+        if st.min_inexact {
+            st.min_slice = None;
+        }
+        if st.max_inexact {
+            st.max_slice = None;
+        }
         let ac = &mut self.accs[li];
-        ac.val_sum += chunk_num_values;
-        ac.comp_sum += total_compressed.max(0) as u64;
-        ac.uncomp_sum += total_uncompressed.max(0) as u64;
+        ac.val_sum = ac.val_sum.saturating_add(chunk_num_values);
+        ac.comp_sum = ac.comp_sum.saturating_add(total_compressed.max(0) as u64);
+        ac.uncomp_sum = ac.uncomp_sum.saturating_add(total_uncompressed.max(0) as u64);
         if ac.codec_id.is_none() {
             ac.codec_id = Some(codec.clamp(-1, 127) as i8);
         }
         if let Some(nc) = st.null_count {
-            ac.null_sum += nc;
-            ac.has_null = true;
+            if nc > chunk_num_values {
+                ac.null_invalid = true;
+            } else if let Some(ns) = ac.null_sum.checked_add(nc) {
+                ac.null_sum = ns;
+                ac.has_null = true;
+            } else {
+                ac.null_sum = u64::MAX;
+                ac.null_invalid = true;
+            }
         } else if chunk_num_values > 0 {
             ac.null_invalid = true;
         }
@@ -2207,6 +2715,7 @@ impl RgScanCtx<'_> {
             ac.max.update(leaf, mx, false, None, Ordering::Greater);
         }
         if capture_samples
+            && !ext_file
             && let Some(slot) = cand.get_mut(li)
             && slot.is_none()
         {
@@ -2229,22 +2738,52 @@ fn walk_struct(
     Ok(())
 }
 
-fn parse_schema_elem(b: &[u8], cur: &mut usize) -> Result<RawSchemaElem, &'static str> {
-    let mut el = RawSchemaElem::default();
+fn parse_schema_elem_ref<'a>(
+    b: &'a [u8],
+    cur: &mut usize,
+    keep_meta: bool,
+) -> Result<RawSchemaElemRef<'a>, &'static str> {
+    let mut el = RawSchemaElemRef::default();
     walk_struct(b, cur, |fid, tc, cur| {
         match (fid, tc) {
             (1, 5) => el.phys_type = Some(read_i32_zz(b, cur)?),
-            (2, 5) => el.type_length = Some(read_i32_zz(b, cur)?),
+            (2, 5) => {
+                let v = read_i32_zz(b, cur)?;
+                if keep_meta {
+                    el.type_length = Some(v);
+                }
+            }
             (3, 5) => el.repetition = Some(read_i32_zz(b, cur)?),
-            (4, 8) => el.name = String::from_utf8_lossy(read_binary_capped(b, cur, 256)?).into(),
+            (4, 8) => {
+                if keep_meta {
+                    el.name = read_binary_capped(b, cur, 256)?;
+                } else {
+                    let _ = read_binary(b, cur)?;
+                }
+            }
             (5, 5) => el.num_children = Some(read_i32_zz(b, cur)?),
-            (6, 5) => el.converted_type = Some(read_i32_zz(b, cur)?),
-            (7, 5) => el.scale = Some(read_i32_zz(b, cur)?),
-            (8, 5) => el.precision = Some(read_i32_zz(b, cur)?),
-            (10, 12) => {
-                let (lbl, l_sc, l_pr) = parse_logical_type(b, cur)?;
-                (el.logical_label, el.scale, el.precision) =
-                    (lbl, el.scale.or(l_sc), el.precision.or(l_pr));
+            (6, 5) => {
+                let v = read_i32_zz(b, cur)?;
+                if keep_meta {
+                    el.converted_type = Some(v);
+                }
+            }
+            (7, 5) => {
+                let v = read_i32_zz(b, cur)?;
+                if keep_meta {
+                    el.scale = Some(v);
+                }
+            }
+            (8, 5) => {
+                let v = read_i32_zz(b, cur)?;
+                if keep_meta {
+                    el.precision = Some(v);
+                }
+            }
+            (10, 12) if keep_meta => {
+                let (lbl, l_sc, l_pr, l_utc) = parse_logical_type(b, cur)?;
+                (el.logical_label, el.scale, el.precision, el.ts_utc) =
+                    (lbl, el.scale.or(l_sc), el.precision.or(l_pr), l_utc);
             }
             _ => skip_value(b, cur, tc, 0)?,
         }
@@ -2253,25 +2792,19 @@ fn parse_schema_elem(b: &[u8], cur: &mut usize) -> Result<RawSchemaElem, &'stati
     Ok(el)
 }
 
-type LogicalTypeParsed = (Option<String>, Option<i32>, Option<i32>);
+type LogicalTypeParsed = (Option<Cow<'static, str>>, Option<i32>, Option<i32>, Option<bool>);
 
 fn parse_logical_type(b: &[u8], cur: &mut usize) -> Result<LogicalTypeParsed, &'static str> {
-    let (mut label, mut out_sc, mut out_pr) = (None, None, None);
+    let (mut label, mut out_sc, mut out_pr, mut out_utc) = (None, None, None, None);
     walk_struct(b, cur, |fid, tc, cur| {
         match (fid, tc) {
-            (1 | 2 | 3 | 6 | 12 | 14, 12) => {
+            (1 | 2 | 3 | 4 | 6 | 11 | 12 | 13 | 14 | 15, 12) => {
+                const LBL: [&str; 16] = [
+                    "", "utf8", "map", "list", "enum", "", "date32", "", "", "", "", "null",
+                    "json", "bson", "uuid", "float16",
+                ];
                 skip_value(b, cur, 12, 0)?;
-                label = Some(
-                    match fid {
-                        1 => "utf8",
-                        2 => "map",
-                        3 => "list",
-                        6 => "date32",
-                        12 => "json",
-                        _ => "uuid",
-                    }
-                    .into(),
-                );
+                label = Some(Cow::Borrowed(LBL[fid as usize]));
             }
             (5, 12) => {
                 let (mut sc, mut pr) = (0, 0);
@@ -2283,25 +2816,39 @@ fn parse_logical_type(b: &[u8], cur: &mut usize) -> Result<LogicalTypeParsed, &'
                     }
                     Ok(())
                 })?;
-                (out_sc, out_pr, label) = (Some(sc), Some(pr), Some(format!("decimal({pr},{sc})")));
+                (out_sc, out_pr, label) =
+                    (Some(sc), Some(pr), Some(Cow::Owned(format!("decimal({pr},{sc})"))));
             }
-            (8, 12) => {
-                let mut unit = "us";
+            (7 | 8, 12) => {
+                let is_ts = fid == 8;
+                let (mut unit_uf, mut is_utc) = (2i16, true);
                 walk_struct(b, cur, |tf, tt, cur| {
-                    if tf == 2 && tt == 12 {
+                    if is_ts && tf == 1 && matches!(tt, 1 | 2) {
+                        is_utc = tt == 1;
+                        Ok(())
+                    } else if tf == 2 && tt == 12 {
                         walk_struct(b, cur, |uf, ut, cur| {
-                            unit = match uf {
-                                1 => "ms",
-                                3 => "ns",
-                                _ => "us",
-                            };
+                            unit_uf = uf;
                             skip_value(b, cur, ut, 0)
                         })
                     } else {
                         skip_value(b, cur, tt, 0)
                     }
                 })?;
-                label = Some(format!("timestamp_{unit}"));
+                if is_ts {
+                    out_utc = Some(is_utc);
+                    label = Some(Cow::Borrowed(match unit_uf {
+                        1 => "timestamp_ms",
+                        3 => "timestamp_ns",
+                        _ => "timestamp_us",
+                    }));
+                } else {
+                    label = Some(Cow::Borrowed(match unit_uf {
+                        1 => "time32_ms",
+                        3 => "time64_ns",
+                        _ => "time64_us",
+                    }));
+                }
             }
             (10, 12) => {
                 let (mut bits, mut signed) = (32, true);
@@ -2316,13 +2863,13 @@ fn parse_logical_type(b: &[u8], cur: &mut usize) -> Result<LogicalTypeParsed, &'
                     }
                     Ok(())
                 })?;
-                label = Some(format!("{}{bits}", if signed { "int" } else { "uint" }));
+                label = Some(Cow::Owned(format!("{}{bits}", if signed { "int" } else { "uint" })));
             }
             _ => skip_value(b, cur, tc, 0)?,
         }
         Ok(())
     })?;
-    Ok((label, out_sc, out_pr))
+    Ok((label, out_sc, out_pr, out_utc))
 }
 
 #[derive(Default)]
@@ -2333,6 +2880,8 @@ struct StatSlices<'a> {
     max_slice: Option<&'a [u8]>,
     has_v2_min: bool,
     has_v2_max: bool,
+    min_inexact: bool,
+    max_inexact: bool,
 }
 
 impl<'a> StatSlices<'a> {
@@ -2354,6 +2903,8 @@ impl<'a> StatSlices<'a> {
                 }
                 (5, 8) => (self.max_slice, self.has_v2_max) = (Some(read_binary(b, cur)?), true),
                 (6, 8) => (self.min_slice, self.has_v2_min) = (Some(read_binary(b, cur)?), true),
+                (7, 1 | 2) => self.max_inexact = tc == 2,
+                (8, 1 | 2) => self.min_inexact = tc == 2,
                 _ => skip_value(b, cur, tc, 0)?,
             }
             Ok(())
@@ -2447,7 +2998,11 @@ fn read_list_header(b: &[u8], cur: &mut usize) -> Result<(usize, u8), &'static s
     let hdr = *b.get(*cur).ok_or("unexpected EOF in Thrift list")?;
     *cur += 1;
     let sz_nib = (hdr >> 4) & 0x0f;
-    let cnt = if sz_nib == 15 { read_uvarint(b, cur)? as usize } else { sz_nib as usize };
+    let cnt = if sz_nib == 15 {
+        usize::try_from(read_uvarint(b, cur)?).map_err(|_| "Thrift list count overflow")?
+    } else {
+        sz_nib as usize
+    };
     Ok((cnt, hdr & 0x0f))
 }
 
@@ -2499,7 +3054,7 @@ fn skip_value(b: &[u8], cur: &mut usize, tc: u8, depth: usize) -> Result<(), &'s
             Ok(())
         }
         11 => {
-            let cnt = read_uvarint(b, cur)? as usize;
+            let cnt = usize::try_from(read_uvarint(b, cur)?).map_err(|_| "oversized Thrift map")?;
             if cnt == 0 {
                 return Ok(());
             }
